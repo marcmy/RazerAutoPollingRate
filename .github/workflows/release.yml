@@ -13,10 +13,7 @@ on:
           - minor
           - major
 
-permissions:
-  actions: write
-  contents: write
-  pull-requests: write
+permissions: {}
 
 concurrency:
   group: windows-release
@@ -24,6 +21,10 @@ concurrency:
 
 jobs:
   prepare-release:
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
     if: github.ref == 'refs/heads/main'
     runs-on: windows-2022
     env:
