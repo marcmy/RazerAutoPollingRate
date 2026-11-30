@@ -66,7 +66,7 @@ jobs:
           upload-release-assets: false
 
   zizmor-pr:
-    name: Audit GitHub Actions (advisory)
+    name: Audit GitHub Actions
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -78,7 +78,6 @@ jobs:
         with:
           persist-credentials: false
       - name: Annotate workflow security findings
-        continue-on-error: true
         uses: zizmorcore/zizmor-action@45d7276c9ca790aabd705e31ca99c6185c3e76dd # v0.8.1
         with:
           version: v1.31.1
