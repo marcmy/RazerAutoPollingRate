@@ -43,3 +43,5 @@ require('./rollingReleaseNotes.test');
 require('./turboAutomation.test');
 
 require('./settingsSaveRace.test');
+
+require('./makeHeaders.test');
