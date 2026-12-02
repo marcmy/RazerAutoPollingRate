@@ -45,57 +45,57 @@ function downloadWithRetries(url, destination) {
   }
 }
 
-function prepareElectronZip() {
-  if (process.platform !== 'win32' || !process.env.CI) {
-    return null;
+function prepareVerifiedArtifact(baseUrl, cacheDir, fileName) {
+  const artifactPath = path.join(cacheDir, fileName);
+  const checksumsPath = path.join(cacheDir, 'SHASUMS256.txt');
+  fs.mkdirSync(cacheDir, { recursive: true });
+  downloadWithRetries(`${baseUrl}/SHASUMS256.txt`, checksumsPath);
+
+  const checksumLine = fs.readFileSync(checksumsPath, 'utf8')
+    .split(/\r?\n/)
+    .find((line) => line.trim().split(/\s+/).slice(1).join(' ').replace(/^\*/, '') === fileName);
+  if (!checksumLine) throw new Error(`Could not find ${fileName} in SHASUMS256.txt`);
+  const expected = checksumLine.trim().split(/\s+/)[0].toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(expected)) throw new Error(`Invalid SHA256 entry for ${fileName}`);
+
+  if (fs.existsSync(artifactPath) && sha256(artifactPath) !== expected) {
+    fs.rmSync(artifactPath, { force: true });
   }
+  if (!fs.existsSync(artifactPath)) {
+    console.log(`Downloading ${fileName}...`);
+    downloadWithRetries(`${baseUrl}/${fileName}`, artifactPath);
+  }
+  const actual = sha256(artifactPath);
+  if (actual !== expected) {
+    fs.rmSync(artifactPath, { force: true });
+    throw new Error(`SHA256 mismatch for ${fileName}: expected ${expected}, got ${actual}`);
+  }
+  console.log(`Verified ${fileName} (${actual})`);
+  return artifactPath;
+}
+
+function prepareElectronZip() {
+  if (process.platform !== 'win32' || !process.env.CI) return null;
 
   const electronVersion = require('electron/package.json').version;
   const fileName = `electron-v${electronVersion}-win32-x64.zip`;
   const cacheDir = path.join(os.tmpdir(), 'razer-auto-polling-rate', 'electron', electronVersion);
-  const zipPath = path.join(cacheDir, fileName);
-  const checksumsPath = path.join(cacheDir, 'SHASUMS256.txt');
-  const releaseBase = `https://github.com/electron/electron/releases/download/v${electronVersion}`;
-
-  fs.mkdirSync(cacheDir, { recursive: true });
-
-  // Refresh the checksum list every run. Reuse the much larger ZIP only when its
-  // published digest still matches.
-  downloadWithRetries(`${releaseBase}/SHASUMS256.txt`, checksumsPath);
-  const checksumLine = fs.readFileSync(checksumsPath, 'utf8')
-    .split(/\r?\n/)
-    .find((line) => line.trim().endsWith(fileName));
-
-  if (!checksumLine) {
-    throw new Error(`Could not find ${fileName} in Electron SHASUMS256.txt`);
-  }
-
-  const expected = checksumLine.trim().split(/\s+/)[0].toLowerCase();
-  if (!/^[a-f0-9]{64}$/.test(expected)) {
-    throw new Error(`Invalid SHA256 entry for ${fileName}`);
-  }
-
-  let validCachedZip = false;
-  if (fs.existsSync(zipPath)) {
-    validCachedZip = sha256(zipPath) === expected;
-    if (!validCachedZip) {
-      fs.rmSync(zipPath, { force: true });
-    }
-  }
-
-  if (!validCachedZip) {
-    console.log(`Downloading Electron ${electronVersion} packaging ZIP...`);
-    downloadWithRetries(`${releaseBase}/${fileName}`, zipPath);
-  }
-
-  const actual = sha256(zipPath);
-  if (actual !== expected) {
-    fs.rmSync(zipPath, { force: true });
-    throw new Error(`SHA256 mismatch for ${fileName}: expected ${expected}, got ${actual}`);
-  }
-
-  console.log(`Verified ${fileName} (${actual})`);
+  const baseUrl = `https://github.com/electron/electron/releases/download/v${electronVersion}`;
+  prepareVerifiedArtifact(baseUrl, cacheDir, fileName);
   return cacheDir;
+}
+
+function prepareElectronHeaders() {
+  if (process.platform !== 'win32') return null;
+
+  const electronVersion = require('electron/package.json').version;
+  const fileName = `node-v${electronVersion}-headers.tar.gz`;
+  const cacheDir = path.join(os.tmpdir(), 'razer-auto-polling-rate', 'electron-headers', electronVersion);
+  const baseUrl = `https://www.electronjs.org/headers/v${electronVersion}`;
+  // node-gyp 12 uses tar 7's writable-stream extraction API for downloads.
+  // tar 8 accepts a file instead. Verify the archive ourselves before passing
+  // it to node-gyp, which still verifies its separately downloaded node.lib.
+  return prepareVerifiedArtifact(baseUrl, cacheDir, fileName);
 }
 
 function runForgeMake(extraEnv = {}) {
@@ -120,7 +120,11 @@ function runForgeMake(extraEnv = {}) {
 
 try {
   const electronZipDir = prepareElectronZip();
-  runForgeMake(electronZipDir ? { ELECTRON_ZIP_DIR: electronZipDir } : {});
+  const headersTarball = prepareElectronHeaders();
+  runForgeMake({
+    ...(electronZipDir ? { ELECTRON_ZIP_DIR: electronZipDir } : {}),
+    ...(headersTarball ? { npm_package_config_node_gyp_tarball: headersTarball } : {}),
+  });
 } catch (error) {
   console.error(error && error.stack ? error.stack : error);
   process.exitCode = 1;

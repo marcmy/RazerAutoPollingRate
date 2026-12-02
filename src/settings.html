@@ -965,8 +965,8 @@
       filter: 'all',
       modalCard: null,
       saveTimer: null,
-      saveInProgress: false,
-      saveQueued: false,
+      saveRevision: 0,
+      savePromise: null,
     };
 
     const byId = (id) => document.getElementById(id);
@@ -1032,51 +1032,54 @@
     }
 
     function scheduleSave(delay = 180) {
+      if (!state.settings) return;
+      state.saveRevision++;
       clearTimeout(state.saveTimer);
+      state.saveTimer = null;
       setStatus('Saving…');
-      state.saveTimer = setTimeout(() => {
-        state.saveTimer = null;
-        saveSettings();
-      }, delay);
+      if (!state.savePromise) {
+        state.saveTimer = setTimeout(() => {
+          state.saveTimer = null;
+          saveSettings();
+        }, delay);
+      }
     }
 
-    async function saveSettings() {
-      if (state.saveInProgress) {
-        state.saveQueued = true;
-        return;
-      }
-
-      state.saveInProgress = true;
-      setStatus('Saving…');
-      try {
-        state.settings = readSettingsFromForm();
-        const result = await window.settingsApi.save({
-          settings: state.settings,
-          rules: state.rules,
-          gameFolders: state.gameFolders,
-          gameMetadata: state.gameMetadata,
-        });
-
-        if (!result.ok) {
-          setStatus((result.warnings || ['Save failed']).join(' '), true);
-          return;
+    function saveSettings() {
+      if (state.savePromise) return state.savePromise;
+      state.savePromise = Promise.resolve().then(async () => {
+        while (true) {
+          const revision = state.saveRevision;
+          try {
+            const result = await window.settingsApi.save({
+              settings: readSettingsFromForm(),
+              rules: state.rules,
+              gameFolders: state.gameFolders,
+              gameMetadata: state.gameMetadata,
+            });
+            // Do not overwrite edits made while this IPC request was pending.
+            if (revision !== state.saveRevision) continue;
+            if (!result.ok) {
+              setStatus((result.warnings || ['Save failed']).join(' '), true);
+              return false;
+            }
+            state.settings = result.settings;
+            state.rules = result.rules;
+            state.gameFolders = result.gameFolders;
+            state.gameMetadata = result.gameMetadata || state.gameMetadata;
+            setStatus('Saved');
+            renderGames();
+            return true;
+          } catch (error) {
+            if (revision !== state.saveRevision) continue;
+            setStatus(error.message, true);
+            return false;
+          }
         }
-
-        state.settings = result.settings;
-        state.rules = result.rules;
-        state.gameFolders = result.gameFolders;
-        state.gameMetadata = result.gameMetadata || state.gameMetadata;
-        setStatus('Saved');
-        renderGames();
-      } catch (error) {
-        setStatus(error.message, true);
-      } finally {
-        state.saveInProgress = false;
-        if (state.saveQueued) {
-          state.saveQueued = false;
-          scheduleSave(0);
-        }
-      }
+      }).finally(() => {
+        state.savePromise = null;
+      });
+      return state.savePromise;
     }
 
     function switchPage(name) {
@@ -1238,23 +1241,12 @@
     }
 
     async function flushSave() {
+      if (!state.settings) return false;
+      state.saveRevision++;
       clearTimeout(state.saveTimer);
       state.saveTimer = null;
-
-      // If a debounced/background save is still in flight, queue the newest form
-      // state and wait for the serialized save chain to drain before rescanning.
-      if (state.saveInProgress) {
-        state.saveQueued = true;
-        while (state.saveInProgress || state.saveQueued) {
-          await new Promise((resolve) => setTimeout(resolve, 20));
-        }
-        return;
-      }
-
-      await saveSettings();
-      while (state.saveInProgress || state.saveQueued) {
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      }
+      setStatus('Saving…');
+      return saveSettings();
     }
 
     function renderLibraries() {
@@ -1310,7 +1302,7 @@
           remove.addEventListener('click', async () => {
             state.gameFolders.splice(index, 1);
             renderLibraries();
-            await flushSave();
+            if (!await flushSave()) return;
             await rescanLibraries();
           });
 
@@ -1540,7 +1532,7 @@
       if (!state.gameFolders.some((item) => normalizedPath(item) === normalizedPath(folder))) {
         state.gameFolders.push(folder);
         renderLibraries();
-        await flushSave();
+        if (!await flushSave()) return;
       }
       await rescanLibraries();
     }
@@ -1628,7 +1620,7 @@
           updateVerboseState();
         }
         if (id === 'auto-detect-games') {
-          await flushSave();
+          if (!await flushSave()) return;
           await rescanLibraries();
         } else {
           scheduleSave(0);
