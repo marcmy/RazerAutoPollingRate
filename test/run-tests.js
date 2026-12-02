@@ -41,3 +41,5 @@ require('./rollingBuildVersion.test');
 require('./rollingReleaseNotes.test');
 
 require('./turboAutomation.test');
+
+require('./settingsSaveRace.test');

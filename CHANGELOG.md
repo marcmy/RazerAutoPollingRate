@@ -14,6 +14,8 @@
 
 ### Fixed
 
+- Fixed settings edits being lost when an earlier asynchronous save completes. Pending changes are preserved and library rescans wait for the latest save to finish successfully.
+
 - Fixed fixed-directory automatic update staging by extracting the verified update package directly with Windows native tar, validating the extracted version and executable, and retaining extraction diagnostics on failure.
 
 - Reduced wireless CrazyLight radio traffic while the mouse is in use. Once the requested rate and Turbo state are verified, RAPR no longer re-reads them every 1.5 seconds (previously five requests per check with Turbo rules); they are re-verified only when the target, matched game or receiver connection changes, after an error, or when input resumes after idle. Battery is still read once a minute. Each full check now reads Turbo once instead of twice. Razer behavior is unchanged.
