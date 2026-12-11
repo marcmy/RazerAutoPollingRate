@@ -1,0 +1,41 @@
+name: Check upstream merge conflicts
+
+on:
+  schedule:
+    - cron: "14 9 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: upstream-conflict-pr
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.repository == 'marcmy/RazerAutoPollingRate'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Check out fork
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch upstream and open a PR if it conflicts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          FORK_BRANCH: main
+          UPSTREAM_REF: FETCH_HEAD
+          UPSTREAM_NAME: nchaudhury/RazerAutoPollingRate@main
+        run: |
+          set -euo pipefail
+          git fetch --no-tags https://github.com/nchaudhury/RazerAutoPollingRate.git refs/heads/main
+          bash .github/scripts/create-upstream-conflict-pr.sh
