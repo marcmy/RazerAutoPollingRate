@@ -19,3 +19,7 @@ updates:
     open-pull-requests-limit: 100
     cooldown:
       default-days: 7
+    groups:
+      codeql-actions:
+        patterns:
+          - "github/codeql-action/*"
