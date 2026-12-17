@@ -576,7 +576,12 @@ pub fn sha256_hex_file(path: &Path) -> Result<String, String> {
         }
         hasher.update(&buf[..n]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    let mut hex = String::with_capacity(64);
+    for b in hasher.finalize() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
 }
 
 pub fn write_sha256sums(dir: &Path, output_file: &Path) -> Result<(), String> {

@@ -301,12 +301,17 @@ pub fn render_polling_battery_bitmap(
 }
 
 pub fn decode_png_rgba(bytes: &[u8]) -> Result<IconBitmap, String> {
-    let mut decoder = png::Decoder::new(bytes);
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder
         .read_info()
         .map_err(|e| format!("PNG decode header failed: {e}"))?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let mut buf = vec![
+        0u8;
+        reader
+            .output_buffer_size()
+            .ok_or("PNG output size exceeds limits")?
+    ];
     let info = reader
         .next_frame(&mut buf)
         .map_err(|e| format!("PNG decode frame failed: {e}"))?;

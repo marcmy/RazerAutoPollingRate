@@ -1,3 +1,4 @@
+use nusb::MaybeFuture;
 use std::collections::HashSet;
 
 use thiserror::Error;
@@ -123,7 +124,7 @@ pub fn list_usb_devices_native() -> Result<Vec<UsbDeviceSummary>, UsbEnumError> 
 
     // Also incorporate pure-Rust `nusb::list_devices` descriptor-only entries (never opens devices)
     // so WinUSB-only devices that don't expose HID or standard USB interface GUIDs are still seen.
-    if let Ok(iter) = nusb::list_devices() {
+    if let Ok(iter) = nusb::list_devices().wait() {
         for dev in iter {
             let vid = dev.vendor_id();
             let pid = dev.product_id();
@@ -144,7 +145,9 @@ pub fn list_usb_devices_native() -> Result<Vec<UsbDeviceSummary>, UsbEnumError> 
 pub fn list_usb_devices_native() -> Result<Vec<UsbDeviceSummary>, UsbEnumError> {
     let mut seen: HashSet<(u16, u16)> = HashSet::new();
     let mut results = Vec::new();
-    let iter = nusb::list_devices().map_err(|e| UsbEnumError::Message(e.to_string()))?;
+    let iter = nusb::list_devices()
+        .wait()
+        .map_err(|e| UsbEnumError::Message(e.to_string()))?;
     for dev in iter {
         let vid = dev.vendor_id();
         let pid = dev.product_id();
