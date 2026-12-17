@@ -27,7 +27,7 @@ nusb = "0.1"
 png = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 thiserror = "2"
 ureq = { version = "3", features = ["json"] }
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
