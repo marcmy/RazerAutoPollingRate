@@ -21,6 +21,23 @@ pub fn run_value_name_for_exe(exec_path: &Path) -> String {
         .to_string()
 }
 
+/// Use Scoop's stable current junction instead of a version-specific directory.
+pub fn stable_autostart_path<F: FnMut(&Path) -> bool>(
+    exec_path: &Path,
+    mut exists: F,
+) -> std::path::PathBuf {
+    if let Some(dir) = exec_path.parent() {
+        if crate::updater::installer::is_scoop_directory(dir, &mut exists) {
+            if let (Some(root), Some(name)) = (dir.parent(), exec_path.file_name()) {
+                let current = root.join("current").join(name);
+                if exists(&current) {
+                    return current;
+                }
+            }
+        }
+    }
+    exec_path.to_path_buf()
+}
 pub fn format_run_command(exec_path: &Path) -> String {
     format!("\"{}\"", exec_path.display())
 }
@@ -82,7 +99,8 @@ pub fn apply_autostart(enabled: bool, exec_path: &Path) -> Result<(), String> {
     // 1. HKCU\...\Run
     let run_key = open_hkcu(RUN_KEY_PATH)?;
     let run_res = if enabled {
-        let cmd_w = to_wide(&format_run_command(exec_path));
+        let stable_path = stable_autostart_path(exec_path, |p| p.exists());
+        let cmd_w = to_wide(&format_run_command(&stable_path));
         let bytes =
             unsafe { std::slice::from_raw_parts(cmd_w.as_ptr() as *const u8, cmd_w.len() * 2) };
         let st = unsafe {

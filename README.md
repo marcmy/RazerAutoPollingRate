@@ -257,3 +257,8 @@ Automated tests mock parsing, matching, rate selection, protocol, updater, and c
 ## License
 
 ISC. See `Cargo.toml` for project metadata.
+
+
+### Scoop installations
+
+Scoop manages updates for its own installations. Exit the tray app before running scoop update razerautopollingrate. The native app will not replace Scoop-managed files through its self-updater. Autostart uses the stable current junction when available, and your existing AppData configuration is retained.

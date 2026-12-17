@@ -1149,6 +1149,13 @@ impl SettingsWindowContent {
             ui.add_space(12.0);
 
             // Row 3: Updates card (full width with right-aligned Check now button)
+            static SCOOP_MANAGED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let scoop_managed = *SCOOP_MANAGED.get_or_init(|| {
+                std::env::current_exe().is_ok_and(|exe| {
+                    crate::updater::installer::detect_install_kind(&exe)
+                        == crate::updater::installer::InstallKind::Scoop
+                })
+            });
             card_frame().show(ui, |ui| {
                 ui.vertical(|ui| {
                     ui.set_width(full_inner_w);
@@ -1161,20 +1168,20 @@ impl SettingsWindowContent {
                                 .color(palette.text_primary),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("Check for Updates").clicked() {
+                            if ui.button(if scoop_managed {"Scoop update instructions"} else {"Check for Updates"}).clicked() {
                                 (self.on_action)(SettingsUiAction::CheckForUpdates);
                             }
                         });
                     });
                     ui.label(
                         RichText::new(
-                            "Check GitHub once a day for a newer app build. Manual checks remain available here and in the tray menu.",
+                            if scoop_managed {"Updates are managed by Scoop. Exit the tray app before updating."} else {"Check GitHub once a day for a newer app build. Manual checks remain available here and in the tray menu."},
                         )
                         .size(12.0)
                         .color(palette.text_muted),
                     );
                     ui.add_space(4.0);
-                    if razer_checkbox(
+                    if !scoop_managed && razer_checkbox(
                         ui,
                         palette,
                         &mut self.settings.automatic_update_checks,

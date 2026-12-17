@@ -351,6 +351,7 @@ struct BackendEngine {
     update_operation: UpdateOperation,
     next_auto_update_check: Option<Instant>,
     updates_enabled_env: bool,
+    scoop_managed: bool,
 }
 
 impl BackendEngine {
@@ -390,8 +391,11 @@ impl BackendEngine {
             }
         }
 
-        let updates_enabled_env = !cfg!(debug_assertions)
-            || std::env::var("RAPR_ENABLE_UPDATES").ok().as_deref() == Some("1");
+        let scoop_managed = std::env::current_exe()
+            .is_ok_and(|exe| detect_install_kind(&exe) == InstallKind::Scoop);
+        let updates_enabled_env = !scoop_managed
+            && (!cfg!(debug_assertions)
+                || std::env::var("RAPR_ENABLE_UPDATES").ok().as_deref() == Some("1"));
         let next_auto_update_check =
             if updates_enabled_env && initial_settings.automatic_update_checks {
                 Some(Instant::now() + UPDATE_STARTUP_DELAY)
@@ -431,18 +435,23 @@ impl BackendEngine {
             update_operation: UpdateOperation::Idle,
             next_auto_update_check,
             updates_enabled_env,
+            scoop_managed,
         }
     }
 
     fn current_menu_state(&self) -> TrayMenuState {
-        let update_label = match self.update_operation {
-            UpdateOperation::Checking => "Checking for Updates...".to_string(),
-            UpdateOperation::Downloading => "Downloading Update...".to_string(),
-            UpdateOperation::Installing => "Installing Update...".to_string(),
-            UpdateOperation::Idle => match self.update_coordinator.pending_release() {
-                Some(rel) => format!("Update Available: {}", rel.tag_name),
-                None => "Check for Updates".to_string(),
-            },
+        let update_label = if self.scoop_managed {
+            "Updates managed by Scoop".to_string()
+        } else {
+            match self.update_operation {
+                UpdateOperation::Checking => "Checking for Updates...".to_string(),
+                UpdateOperation::Downloading => "Downloading Update...".to_string(),
+                UpdateOperation::Installing => "Installing Update...".to_string(),
+                UpdateOperation::Idle => match self.update_coordinator.pending_release() {
+                    Some(rel) => format!("Update Available: {}", rel.tag_name),
+                    None => "Check for Updates".to_string(),
+                },
+            }
         };
         TrayMenuState {
             detection_enabled: self.detection_enabled,
@@ -1502,6 +1511,19 @@ impl BackendEngine {
     }
 
     fn handle_check_updates(&mut self, manual: bool) {
+        if self.scoop_managed {
+            if manual {
+                self.shared
+                    .push_ui_notification(UiNotification::ShowMessageBox {
+                    title: "Updates managed by Scoop".into(),
+                    message:
+                        "Exit Razer Auto Polling Rate, then run scoop update razerautopollingrate."
+                            .into(),
+                    is_error: false,
+                });
+            }
+            return;
+        }
         if !self.updates_enabled_env || self.update_operation != UpdateOperation::Idle {
             return;
         }
@@ -1611,9 +1633,21 @@ impl BackendEngine {
             return false;
         };
         let install_kind = detect_install_kind(&current_exe);
+        if install_kind == InstallKind::Scoop {
+            self.shared
+                .push_ui_notification(UiNotification::ShowMessageBox {
+                    title: "Updates managed by Scoop".into(),
+                    message:
+                        "Exit Razer Auto Polling Rate, then run scoop update razerautopollingrate."
+                            .into(),
+                    is_error: false,
+                });
+            return false;
+        }
         let asset = match install_kind {
             InstallKind::InnoSetup | InstallKind::LegacySquirrel => select_setup_asset(&release),
             InstallKind::PortableOrScoop => select_full_package_asset(&release),
+            InstallKind::Scoop => return false,
         };
         let Some(asset) = asset.cloned() else {
             let msg = format!(
@@ -1725,6 +1759,7 @@ impl BackendEngine {
                     updater_log.to_string_lossy().to_string(),
                 ]
             }
+            InstallKind::Scoop => return false,
             InstallKind::PortableOrScoop => {
                 let install_dir = match current_exe.parent() {
                     Some(d) => d.to_path_buf(),

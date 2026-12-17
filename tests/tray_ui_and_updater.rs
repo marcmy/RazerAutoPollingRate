@@ -720,3 +720,36 @@ fn settings_save_coordinator_ignores_stale_responses_and_gates_rescan() {
         resolved_single_instance_mutex_name(Some(r"c:\temp\RAPR-BENCH-A"))
     );
 }
+
+#[test]
+fn scoop_install_kind_and_stable_startup_path() {
+    use razerautopollingrate::platform::autostart::stable_autostart_path;
+    let root = TempDir::new().unwrap();
+    let version = root.path().join("20261216.1723");
+    let current = root.path().join("current");
+    fs::create_dir_all(&version).unwrap();
+    fs::create_dir_all(&current).unwrap();
+    let exe = version.join("razerautopollingrate.exe");
+    let stable = current.join("razerautopollingrate.exe");
+    fs::write(&exe, b"MZ").unwrap();
+    fs::write(&stable, b"MZ").unwrap();
+    for (install, manifest) in [
+        ("install.json", "manifest.json"),
+        ("scoop-install.json", "scoop-manifest.json"),
+    ] {
+        fs::write(version.join(install), "{}").unwrap();
+        fs::write(version.join(manifest), "{}").unwrap();
+        assert_eq!(
+            detect_install_kind_with_exists(&exe, |p| p.exists()),
+            InstallKind::Scoop
+        );
+        assert_eq!(stable_autostart_path(&exe, |p| p.exists()), stable);
+        fs::remove_file(version.join(install)).unwrap();
+        fs::remove_file(version.join(manifest)).unwrap();
+    }
+    assert_eq!(
+        detect_install_kind_with_exists(&exe, |p| p.exists()),
+        InstallKind::PortableOrScoop
+    );
+    assert_eq!(stable_autostart_path(&exe, |p| p.exists()), exe);
+}

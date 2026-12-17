@@ -12,6 +12,7 @@ pub enum InstallKind {
     InnoSetup,
     LegacySquirrel,
     PortableOrScoop,
+    Scoop,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -30,6 +31,11 @@ pub enum UpdateInstallError {
     Io(#[from] std::io::Error),
 }
 
+/// Scoop writes installation metadata alongside the executable.
+pub fn is_scoop_directory<F: FnMut(&Path) -> bool>(dir: &Path, mut exists: F) -> bool {
+    (exists(&dir.join("install.json")) && exists(&dir.join("manifest.json")))
+        || (exists(&dir.join("scoop-install.json")) && exists(&dir.join("scoop-manifest.json")))
+}
 pub fn detect_install_kind(exec_path: &Path) -> InstallKind {
     detect_install_kind_with_exists(exec_path, |p| p.exists())
 }
@@ -41,11 +47,17 @@ where
     let Some(parent) = exec_path.parent() else {
         return InstallKind::PortableOrScoop;
     };
+    if is_scoop_directory(parent, &mut exists) {
+        return InstallKind::Scoop;
+    }
     if exists(&parent.join("unins000.exe")) {
         return InstallKind::InnoSetup;
     }
     if let Some(dir_name) = parent.file_name().and_then(|s| s.to_str()) {
-        if dir_name.len() > 4 && dir_name[..4].eq_ignore_ascii_case("app-") {
+        if dir_name
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("app-"))
+        {
             if let Some(grandparent) = parent.parent() {
                 if exists(&grandparent.join("Update.exe")) {
                     return InstallKind::LegacySquirrel;
