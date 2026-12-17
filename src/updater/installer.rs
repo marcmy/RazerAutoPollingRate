@@ -161,9 +161,12 @@ pub fn stage_update_package(
                 .by_index(i)
                 .map_err(|e| UpdateInstallError::Message(format!("Archive entry error: {e}")))?;
             let Some(enclosed) = entry.enclosed_name() else {
+                let raw_name = entry
+                    .name()
+                    .map(|n| n.into_owned())
+                    .unwrap_or_else(|_| "<invalid entry name>".to_string());
                 return Err(UpdateInstallError::Message(format!(
-                    "Archive contains unsafe path: {}",
-                    entry.name()
+                    "Archive contains unsafe path: {raw_name}"
                 )));
             };
             let out_path = stage_root.join(enclosed);
