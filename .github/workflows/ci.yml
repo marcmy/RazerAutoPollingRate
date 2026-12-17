@@ -217,7 +217,7 @@ jobs:
           $internalVersion = "$cargoVersion.0"
           $versionField = if ($isRolling) { 'buildDisplayVersion' } else { 'version' }
 
-          $printedVersion = (& target\release\razerautopollingrate.exe --print-version).Trim()
+          $printedVersion = (& target\release\razerautopollingrate.exe --print-version | Out-String).Trim()
           if ($LASTEXITCODE -ne 0 -or $printedVersion -ne $displayVersion) {
             throw "Packaged binary --print-version returned '$printedVersion', expected '$displayVersion'"
           }

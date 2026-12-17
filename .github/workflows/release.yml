@@ -529,7 +529,7 @@ jobs:
           $displayVersion = $env:RELEASE_VERSION
           $internalVersion = "$displayVersion.0"
 
-          $printedVersion = (& target\release\razerautopollingrate.exe --print-version).Trim()
+          $printedVersion = (& target\release\razerautopollingrate.exe --print-version | Out-String).Trim()
           if ($LASTEXITCODE -ne 0 -or $printedVersion -ne $displayVersion) {
             throw "Release binary --print-version returned '$printedVersion', expected '$displayVersion'"
           }
