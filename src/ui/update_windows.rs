@@ -50,7 +50,9 @@ impl UpdatePromptContent {
 }
 
 impl EguiWindowContent for UpdatePromptContent {
-    fn ui(&mut self, ctx: &egui::Context, palette: &AppPalette, _hwnd: isize) -> WindowControl {
+    fn ui(&mut self, root: &mut egui::Ui, palette: &AppPalette, _hwnd: isize) -> WindowControl {
+        let context = root.ctx().clone();
+        let ctx = &context;
         let mut control = WindowControl::default();
 
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -70,7 +72,7 @@ impl EguiWindowContent for UpdatePromptContent {
                     .fill(palette.bg_window)
                     .inner_margin(Margin::same(22)),
             )
-            .show(ctx, |ui| {
+            .show(root, |ui| {
                 ui.label(
                     RichText::new("Update available")
                         .strong()
@@ -144,7 +146,9 @@ impl UpdateProgressContent {
 }
 
 impl EguiWindowContent for UpdateProgressContent {
-    fn ui(&mut self, ctx: &egui::Context, palette: &AppPalette, _hwnd: isize) -> WindowControl {
+    fn ui(&mut self, root: &mut egui::Ui, palette: &AppPalette, _hwnd: isize) -> WindowControl {
+        let context = root.ctx().clone();
+        let ctx = &context;
         let snap = self
             .state
             .lock()
@@ -162,7 +166,7 @@ impl EguiWindowContent for UpdateProgressContent {
                     .fill(palette.bg_window)
                     .inner_margin(Margin::same(22)),
             )
-            .show(ctx, |ui| {
+            .show(root, |ui| {
                 ui.label(
                     RichText::new("Installing update")
                         .strong()
@@ -245,16 +249,16 @@ impl UpdateChangelogContent {
 }
 
 impl EguiWindowContent for UpdateChangelogContent {
-    fn ui(&mut self, ctx: &egui::Context, palette: &AppPalette, _hwnd: isize) -> WindowControl {
+    fn ui(&mut self, root: &mut egui::Ui, palette: &AppPalette, _hwnd: isize) -> WindowControl {
         let mut control = WindowControl::default();
 
-        egui::TopBottomPanel::bottom("changelog_footer")
+        egui::Panel::bottom("changelog_footer")
             .frame(
                 Frame::new()
                     .fill(palette.bg_sidebar)
                     .inner_margin(Margin::symmetric(20, 12)),
             )
-            .show(ctx, |ui| {
+            .show(root, |ui| {
                 ui.horizontal(|ui| {
                     if ui.button("View full changelog").clicked() {
                         let _ = open_external_url(FULL_CHANGELOG_URL);
@@ -273,7 +277,7 @@ impl EguiWindowContent for UpdateChangelogContent {
                     .fill(palette.bg_window)
                     .inner_margin(Margin::same(20)),
             )
-            .show(ctx, |ui| {
+            .show(root, |ui| {
                 ui.label(
                     RichText::new("What's new")
                         .strong()

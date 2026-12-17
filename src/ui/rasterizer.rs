@@ -25,39 +25,44 @@ impl SoftwareRenderer {
         Self::default()
     }
 
-    pub fn apply_textures_delta(&mut self, delta: &TexturesDelta) {
-        for (id, image_delta) in &delta.set {
-            let (src_w, src_h, src_pixels) = extract_premultiplied_rgba(&image_delta.image);
-            if let Some([pos_x, pos_y]) = image_delta.pos {
-                if let Some(tex) = self.textures.get_mut(id) {
-                    for row in 0..src_h {
-                        let dst_y = pos_y + row;
-                        if dst_y >= tex.height {
-                            break;
+    pub fn apply_textures_delta(&mut self, delta: &mut TexturesDelta) {
+        for (id, updates) in delta.set.drain() {
+            for image_delta in updates {
+                let (src_w, src_h, src_pixels) = extract_premultiplied_rgba(&image_delta.image);
+                if let Some([pos_x, pos_y]) = image_delta.pos {
+                    if let Some(tex) = self.textures.get_mut(&id) {
+                        if pos_x >= tex.width || pos_y >= tex.height {
+                            continue;
                         }
-                        let copy_w = src_w.min(tex.width.saturating_sub(pos_x));
-                        let src_off = row * src_w * 4;
-                        let dst_off = (dst_y * tex.width + pos_x) * 4;
-                        tex.pixels[dst_off..dst_off + copy_w * 4]
-                            .copy_from_slice(&src_pixels[src_off..src_off + copy_w * 4]);
+                        for row in 0..src_h {
+                            let dst_y = pos_y + row;
+                            if dst_y >= tex.height {
+                                break;
+                            }
+                            let copy_w = src_w.min(tex.width.saturating_sub(pos_x));
+                            let src_off = row * src_w * 4;
+                            let dst_off = (dst_y * tex.width + pos_x) * 4;
+                            tex.pixels[dst_off..dst_off + copy_w * 4]
+                                .copy_from_slice(&src_pixels[src_off..src_off + copy_w * 4]);
+                        }
                     }
+                } else {
+                    self.textures.insert(
+                        id,
+                        CpuTexture {
+                            width: src_w,
+                            height: src_h,
+                            pixels: src_pixels,
+                        },
+                    );
                 }
-            } else {
-                self.textures.insert(
-                    *id,
-                    CpuTexture {
-                        width: src_w,
-                        height: src_h,
-                        pixels: src_pixels,
-                    },
-                );
             }
         }
     }
 
-    pub fn free_textures(&mut self, delta: &TexturesDelta) {
-        for id in &delta.free {
-            self.textures.remove(id);
+    pub fn free_textures(&mut self, delta: &mut TexturesDelta) {
+        for id in delta.free.drain() {
+            self.textures.remove(&id);
         }
     }
 
@@ -154,26 +159,15 @@ impl SoftwareRenderer {
 fn extract_premultiplied_rgba(image: &ImageData) -> (usize, usize, Vec<u8>) {
     match image {
         ImageData::Color(color_img) => {
-            let w = color_img.size[0];
-            let h = color_img.size[1];
+            let [w, h] = color_img.resolution();
             let mut out = Vec::with_capacity(w * h * 4);
-            for c in &color_img.pixels {
-                out.extend_from_slice(&c.to_array());
-            }
-            (w, h, out)
-        }
-        ImageData::Font(font_img) => {
-            let w = font_img.size[0];
-            let h = font_img.size[1];
-            let mut out = Vec::with_capacity(w * h * 4);
-            for c in font_img.srgba_pixels(None) {
+            for c in color_img.pixels() {
                 out.extend_from_slice(&c.to_array());
             }
             (w, h, out)
         }
     }
 }
-
 #[inline(always)]
 fn mul_u8(a: u8, b: u8) -> u8 {
     ((u16::from(a) * u16::from(b) + 127) / 255) as u8

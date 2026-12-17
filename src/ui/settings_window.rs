@@ -2084,8 +2084,8 @@ impl SettingsWindowContent {
         }
 
         // Dimmed backdrop
-        let screen = ctx.screen_rect();
-        egui::Area::new(egui::Id::new("game_modal_backdrop"))
+        let screen = ctx.content_rect();
+        egui::Area::new(egui::Id::unique("game_modal_backdrop"))
             .fixed_pos(screen.min)
             .order(egui::Order::Middle)
             .show(ctx, |ui| {
@@ -2116,7 +2116,7 @@ impl SettingsWindowContent {
         let default_game_rate = self.settings.default_game_polling_rate;
 
         egui::Window::new("Configure Game")
-            .id(egui::Id::new("game_edit_modal"))
+            .id(egui::Id::unique("game_edit_modal"))
             .collapsible(false)
             .resizable(false)
             .title_bar(false)
@@ -2505,19 +2505,21 @@ fn draw_nav_icon(painter: &egui::Painter, rect: egui::Rect, page: SettingsPage, 
 }
 
 impl EguiWindowContent for SettingsWindowContent {
-    fn ui(&mut self, ctx: &egui::Context, palette: &AppPalette, hwnd: isize) -> WindowControl {
+    fn ui(&mut self, root: &mut egui::Ui, palette: &AppPalette, hwnd: isize) -> WindowControl {
+        let context = root.ctx().clone();
+        let ctx = &context;
         self.drain_backend_updates();
 
-        egui::SidePanel::left("settings_sidebar")
+        egui::Panel::left("settings_sidebar")
             .resizable(false)
-            .exact_width(218.0)
+            .exact_size(218.0)
             .frame(
                 Frame::new()
                     .fill(palette.bg_sidebar)
                     .stroke(Stroke::new(1.0_f32, palette.border))
                     .inner_margin(Margin::same(14)),
             )
-            .show(ctx, |ui| {
+            .show(root, |ui| {
                 self.render_sidebar(ui, palette);
             });
 
@@ -2527,7 +2529,7 @@ impl EguiWindowContent for SettingsWindowContent {
                     .fill(palette.bg_window)
                     .inner_margin(Margin::symmetric(24, 18)),
             )
-            .show(ctx, |ui| {
+            .show(root, |ui| {
                 self.render_topbar(ui, palette);
                 match self.page {
                     SettingsPage::General => self.render_general_page(ui, palette),

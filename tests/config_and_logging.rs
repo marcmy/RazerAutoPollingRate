@@ -70,17 +70,19 @@ fn config_ini_reads_settings_folders_and_rules_back_in_numeric_order() {
     let cfg_path = dir.path().join("config.ini");
     fs::write(
         &cfg_path,
-        "[settings]\n\
-         inactive_polling_rate=250\n\
-         default_game_polling_rate=8000\n\
-         detection_mode=running\n\
-         polling_check_interval_ms=200\n\
-         [game_folders]\n\
-         2=E:\\Portable Games\n\
-         1=D:\\Games\n\
-         [rules]\n\
-         2=\"C:\\Games\\Quake Live\\quake_live_x64.exe\" default\n\
-         1=r5apex.exe 4000\n",
+        concat!(
+            "[settings]\n",
+            "inactive_polling_rate=250\n",
+            "default_game_polling_rate=8000\n",
+            "detection_mode=running\n",
+            "polling_check_interval_ms=200\n",
+            "[game_folders]\n",
+            "2=E:\\Portable Games\n",
+            "1=D:\\Games\n",
+            "[rules]\n",
+            "2=\"C:\\Games\\Quake Live\\quake_live_x64.exe\" default\n",
+            "1=r5apex.exe 4000\n",
+        ),
     )
     .unwrap();
 
