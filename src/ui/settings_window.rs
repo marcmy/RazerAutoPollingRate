@@ -73,6 +73,12 @@ pub enum SettingsBackendUpdate {
         libraries: Vec<GameLibrary>,
         games: Vec<GameCard>,
     },
+    ExternalConfigReloaded {
+        rules: Vec<EditorRule>,
+        game_metadata: Vec<GameMetadataEntry>,
+        libraries: Vec<GameLibrary>,
+        games: Vec<GameCard>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -158,7 +164,7 @@ impl SettingsWindowContent {
         let status_text = if status_is_error {
             snapshot.warnings.join(" ")
         } else {
-            "Saved".to_string()
+            String::new()
         };
         let polling_interval_text = snapshot.settings.polling_check_interval_ms.to_string();
 
@@ -256,6 +262,34 @@ impl SettingsWindowContent {
                     self.scanning = false;
                     self.status_text = "Scan complete".to_string();
                     self.status_is_error = false;
+                }
+                SettingsBackendUpdate::ExternalConfigReloaded {
+                    rules,
+                    game_metadata,
+                    libraries,
+                    games,
+                } => {
+                    if !self.save_coord.is_saving() {
+                        let open_modal_id = self
+                            .modal
+                            .as_ref()
+                            .and_then(|m| self.games.get(m.card_index))
+                            .map(|c| c.id.clone());
+                        self.rules = rules;
+                        self.game_metadata = game_metadata;
+                        self.libraries = libraries;
+                        self.games = games;
+                        if let Some(modal_id) = open_modal_id {
+                            if let Some(new_idx) = self.games.iter().position(|c| c.id == modal_id)
+                            {
+                                if let Some(modal) = &mut self.modal {
+                                    modal.card_index = new_idx;
+                                }
+                            } else {
+                                self.modal = None;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -818,18 +852,19 @@ impl SettingsWindowContent {
             });
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let status_col = if self.status_is_error {
-                    palette.danger
-                } else {
-                    palette.text_muted
-                };
-                ui.label(
-                    RichText::new(&self.status_text)
-                        .size(12.0)
-                        .color(status_col),
-                );
-
-                ui.add_space(10.0);
+                if !self.status_text.is_empty() {
+                    let status_col = if self.status_is_error {
+                        palette.danger
+                    } else {
+                        palette.text_muted
+                    };
+                    ui.label(
+                        RichText::new(&self.status_text)
+                            .size(12.0)
+                            .color(status_col),
+                    );
+                    ui.add_space(10.0);
+                }
                 let (pill_text, dot_col, text_col, bg_col, border_col) = if self.runtime.enabled {
                     (
                         "Detection Active",

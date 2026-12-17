@@ -1485,6 +1485,18 @@ impl BackendEngine {
             } else {
                 self.push_tray("loading.png", &format!("Added {target} at {rate} Hz"));
                 self.run_guarded_check(false);
+                if self.shared.settings_window_open.load(Ordering::Relaxed) {
+                    let snap = self.shared.load_settings_snapshot();
+                    self.shared.settings_bridge.push(
+                        SettingsBackendUpdate::ExternalConfigReloaded {
+                            rules: snap.rules,
+                            game_metadata: snap.game_metadata,
+                            libraries: snap.libraries,
+                            games: snap.games,
+                        },
+                    );
+                    self.shared.invalidate_settings_window();
+                }
             }
         }
     }
