@@ -48,12 +48,22 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Audit Cargo dependencies
-        uses: rustsec/actions/cargo-audit-install@1d0b89e904527e962e0423d2add11ea2208817bc
-        with:
-          version: "0.23.0"
       - name: Run RustSec audit
-        run: cargo audit
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          audit_dir="$(mktemp -d)"
+          trap 'rm -rf "$audit_dir"' EXIT
+          archive="$audit_dir/cargo-audit.tgz"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --retry 3 --max-time 120 \
+            --output "$archive" \
+            'https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-gnu-v0.23.0.tgz'
+          echo "b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59  $archive" | sha256sum --check --strict
+          tar -xzf "$archive" -C "$audit_dir" --strip-components=1 \
+            cargo-audit-x86_64-unknown-linux-gnu-v0.23.0/cargo-audit
+          "$audit_dir/cargo-audit" audit --file "$GITHUB_WORKSPACE/Cargo.lock"
 
   test:
     runs-on: windows-2022
