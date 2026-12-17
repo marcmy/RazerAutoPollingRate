@@ -21,7 +21,7 @@ name = "release_tools"
 path = "src/bin/release_tools.rs"
 
 [dependencies]
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+jiff = "0.2"
 egui = { version = "0.38", default-features = false, features = ["default_fonts"] }
 nusb = "0.2"
 png = "0.18"

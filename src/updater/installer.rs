@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -153,7 +153,7 @@ pub fn stage_update_package(
     let mut log_lines: Vec<String> = Vec::new();
     log_lines.push(format!(
         "[{}] Starting pure-Rust ZIP staging of {}",
-        Utc::now().to_rfc3339(),
+        Timestamp::now(),
         package_path.display()
     ));
 
@@ -449,16 +449,13 @@ pub fn run_in_place_update_worker(
 ) -> i32 {
     let _ = fs::write(
         startup_log,
-        format!(
-            "{} Native in-place updater started.\n",
-            Utc::now().to_rfc3339()
-        ),
+        format!("{} Native in-place updater started.\n", Timestamp::now()),
     );
-    let _ = fs::write(ready_file, format!("{}\n", Utc::now().to_rfc3339()));
+    let _ = fs::write(ready_file, format!("{}\n", Timestamp::now()));
 
     let mut log = vec![format!(
         "[{}] Waiting for parent PID {parent_pid} to exit...",
-        Utc::now().to_rfc3339()
+        Timestamp::now()
     )];
     wait_for_parent_exit(parent_pid);
 
@@ -528,16 +525,13 @@ pub fn run_installer_update_worker(
 ) -> i32 {
     let _ = fs::write(
         startup_log,
-        format!(
-            "{} Native installer updater started.\n",
-            Utc::now().to_rfc3339()
-        ),
+        format!("{} Native installer updater started.\n", Timestamp::now()),
     );
-    let _ = fs::write(ready_file, format!("{}\n", Utc::now().to_rfc3339()));
+    let _ = fs::write(ready_file, format!("{}\n", Timestamp::now()));
 
     let mut log = vec![format!(
         "[{}] Waiting for parent PID {parent_pid} to exit...",
-        Utc::now().to_rfc3339()
+        Timestamp::now()
     )];
     wait_for_parent_exit(parent_pid);
 

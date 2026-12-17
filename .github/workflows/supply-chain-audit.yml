@@ -19,17 +19,17 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-      checks: write
-      issues: write
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Audit Cargo dependencies against RustSec
-        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
+        uses: rustsec/actions/cargo-audit-install@1d0b89e904527e962e0423d2add11ea2208817bc
         with:
-          token: ${{ github.token }}
+          version: "0.23.0"
+      - name: Run RustSec audit
+        run: cargo audit
 
   trivy:
     name: Trivy security scan

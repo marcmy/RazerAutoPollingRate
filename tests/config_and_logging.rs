@@ -1,7 +1,7 @@
 use std::fs;
 use std::time::{Duration, SystemTime};
 
-use chrono::{TimeZone, Utc};
+use jiff::Timestamp;
 use serde_json::Map;
 use tempfile::TempDir;
 
@@ -448,7 +448,7 @@ fn one_time_migration_imports_legacy_store_and_processlist_cfg() {
 #[test]
 fn diagnostic_logger_names_logs_by_date_and_program() {
     let dir = TempDir::new().unwrap();
-    let dt = Utc.with_ymd_and_hms(2026, 6, 9, 5, 4, 3).unwrap();
+    let dt = "2026-06-09T05:04:03Z".parse::<Timestamp>().unwrap();
     assert_eq!(format_log_date_utc(dt), "06-09-2026");
 
     let mut logger = DiagnosticLogger::new(dir.path(), 10);
@@ -468,7 +468,7 @@ fn diagnostic_logger_names_logs_by_date_and_program() {
         .to_string_lossy()
         .ends_with("-r5apex.exe.txt"));
     let contents = fs::read_to_string(&path).unwrap();
-    assert!(contents.contains("session_start"));
+    assert!(contents.contains("[2026-06-09T05:04:03.000Z] session_start"));
 }
 
 #[test]
@@ -482,7 +482,7 @@ fn diagnostic_logger_sanitizes_full_path_program_names() {
 #[test]
 fn diagnostic_logger_ignores_verbose_events_unless_enabled() {
     let dir = TempDir::new().unwrap();
-    let dt = Utc.with_ymd_and_hms(2026, 6, 9, 12, 0, 0).unwrap();
+    let dt = "2026-06-09T12:00:00Z".parse::<Timestamp>().unwrap();
     let mut logger = DiagnosticLogger::new(dir.path(), 10);
     let target = DiagnosticSessionTarget {
         matched_process: Some("game.exe".to_string()),
@@ -504,7 +504,7 @@ fn diagnostic_logger_ignores_verbose_events_unless_enabled() {
 #[test]
 fn diagnostic_logger_stops_when_configured_process_exits() {
     let dir = TempDir::new().unwrap();
-    let dt = Utc.with_ymd_and_hms(2026, 6, 9, 12, 0, 0).unwrap();
+    let dt = "2026-06-09T12:00:00Z".parse::<Timestamp>().unwrap();
     let mut logger = DiagnosticLogger::new(dir.path(), 10);
     logger.update_session(
         true,
