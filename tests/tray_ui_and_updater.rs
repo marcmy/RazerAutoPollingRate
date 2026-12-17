@@ -157,25 +157,33 @@ fn software_rasterizer_renders_clipped_egui_ui_into_bgra_framebuffer() {
         )),
         ..Default::default()
     };
-    let output = ctx.run(raw, |ctx| {
-        egui::CentralPanel::default().show(ctx, |ui| {
+    let mut output = ctx.run_ui(raw, |root| {
+        egui::CentralPanel::default().show(root, |ui| {
             let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(40.0, 20.0));
             ui.painter()
                 .rect_filled(rect, 0.0, egui::Color32::from_rgb(0x44, 0xD6, 0x2C));
-            ui.label("Hello Native Rust");
+            ui.add_space(35.0);
+            ui.colored_label(egui::Color32::RED, "Hello Native Rust");
         });
     });
 
     let mut renderer = SoftwareRenderer::new();
-    renderer.apply_textures_delta(&output.textures_delta);
+    renderer.apply_textures_delta(&mut output.textures_delta);
     let prims = ctx.tessellate(output.shapes, 1.0);
     let mut fb = vec![0u8; 200 * 100 * 4];
     renderer.paint(200, 100, 1.0, [10, 10, 10, 255], &prims, &mut fb);
-    renderer.free_textures(&output.textures_delta);
+    renderer.free_textures(&mut output.textures_delta);
 
     // Check pixel (20, 20) inside green rect: BGRA = [0x2C, 0xD6, 0x44, 0xFF]
     let off = (20 * 200 + 20) * 4;
     assert_eq!(&fb[off..off + 4], &[0x2C, 0xD6, 0x44, 0xFF]);
+    assert!(
+        fb.as_chunks::<4>().0.iter().any(|p| p[2] > 150
+            && p[2] > p[1].saturating_add(80)
+            && p[2] > p[0].saturating_add(80)),
+        "glyph texture did not render"
+    );
+    assert!(output.textures_delta.is_empty());
 }
 
 #[test]

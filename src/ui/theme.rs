@@ -235,7 +235,13 @@ pub fn configure_egui_context(ctx: &egui::Context, dark: bool) -> AppPalette {
     style.spacing.interact_size.y = 32.0;
     style.spacing.combo_height = 240.0;
     style.spacing.scroll.bar_width = 7.0;
-    ctx.set_style(style);
+    let theme = if dark {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    };
+    ctx.set_theme(theme);
+    ctx.set_style_of(theme, style);
 
     palette
 }

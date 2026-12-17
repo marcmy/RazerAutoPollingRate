@@ -15,7 +15,7 @@ pub struct WindowConfig {
 }
 
 pub trait EguiWindowContent {
-    fn ui(&mut self, ctx: &egui::Context, palette: &AppPalette, hwnd: isize) -> WindowControl;
+    fn ui(&mut self, root: &mut egui::Ui, palette: &AppPalette, hwnd: isize) -> WindowControl;
     fn on_closed(&mut self) {}
 }
 
@@ -201,14 +201,15 @@ pub mod win32_impl {
                 }
 
                 let ppp = self.pixels_per_point();
+                let mut events = std::mem::take(&mut self.events);
+                events.push(Event::ModifiersChanged(current_modifiers()));
                 let raw_input = RawInput {
                     screen_rect: Some(Rect::from_min_size(
                         Pos2::ZERO,
                         egui::vec2(w as f32 / ppp, h as f32 / ppp),
                     )),
                     time: Some(self.start_time.elapsed().as_secs_f64()),
-                    modifiers: current_modifiers(),
-                    events: std::mem::take(&mut self.events),
+                    events,
                     ..Default::default()
                 };
                 self.ctx.set_pixels_per_point(ppp);
@@ -217,8 +218,8 @@ pub mod win32_impl {
                 let palette = self.palette;
                 let content = &mut self.content;
                 let hwnd_raw = hwnd.0 as isize;
-                let full_output = self.ctx.run(raw_input, |ctx| {
-                    control = content.ui(ctx, &palette, hwnd_raw);
+                let mut full_output = self.ctx.run_ui(raw_input, |root| {
+                    control = content.ui(root, &palette, hwnd_raw);
                 });
 
                 self.current_cursor = full_output.platform_output.cursor_icon;
@@ -239,7 +240,7 @@ pub mod win32_impl {
                 }
 
                 self.renderer
-                    .apply_textures_delta(&full_output.textures_delta);
+                    .apply_textures_delta(&mut full_output.textures_delta);
                 let primitives = self.ctx.tessellate(full_output.shapes, ppp);
                 self.ensure_surface(w, h);
 
@@ -263,7 +264,7 @@ pub mod win32_impl {
                     let _ = EndPaint(hwnd, &ps);
                 }
 
-                self.renderer.free_textures(&full_output.textures_delta);
+                self.renderer.free_textures(&mut full_output.textures_delta);
 
                 if control.close_requested {
                     // Post asynchronously so DestroyWindow/WM_DESTROY runs outside `paint_hwnd`.
@@ -582,6 +583,8 @@ pub mod win32_impl {
                 state.events.push(Event::MouseWheel {
                     unit: MouseWheelUnit::Line,
                     delta: vec,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
                     modifiers: current_modifiers(),
                 });
                 request_repaint(hwnd);
