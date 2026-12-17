@@ -1,0 +1,129 @@
+use crate::hardware::devices::{is_wireless_crazylight, MouseBackendKind, MouseIdentity};
+
+pub const MOUSE_IDLE_MS: u64 = 10_000;
+
+#[derive(Debug, Clone)]
+pub struct IdleCheckInput<'a> {
+    pub mouse: Option<&'a MouseIdentity>,
+    pub connection_token: Option<&'a str>,
+    pub last_input_ms: u64,
+    pub monitor_ready: bool,
+    pub target_rate: u32,
+    pub turbo_target: bool,
+    pub enabled: bool,
+    pub selection_key: &'a str,
+    pub now_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdleDecision {
+    pub pause: bool,
+    pub entered_idle: bool,
+    pub resumed: bool,
+    pub skip_verification: bool,
+    pub idle_age_ms: u64,
+    pub signature: String,
+    pub eligible: bool,
+}
+
+/// Sleep-preservation policy for the validated wireless Pulsar X2 CrazyLight (`3710:5406`).
+/// Stops all HID/USB configuration and battery queries after 10 seconds without real mouse input
+/// once rate & Turbo state are verified, and avoids redundant rate/Turbo reads while active.
+#[derive(Debug)]
+pub struct MouseIdlePolicy {
+    idle_ms: u64,
+    started_at_ms: u64,
+    verified_signature: Option<String>,
+    paused: bool,
+}
+
+impl MouseIdlePolicy {
+    pub fn new(started_at_ms: u64) -> Self {
+        Self::with_idle_ms(started_at_ms, MOUSE_IDLE_MS)
+    }
+
+    pub fn with_idle_ms(started_at_ms: u64, idle_ms: u64) -> Self {
+        Self {
+            idle_ms,
+            started_at_ms,
+            verified_signature: None,
+            paused: false,
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    pub fn mark_verified(&mut self, signature: String) {
+        self.verified_signature = Some(signature);
+    }
+
+    pub fn reset(&mut self) {
+        self.verified_signature = None;
+        self.paused = false;
+    }
+
+    pub fn remaining_until_idle_ms(&self, last_input_ms: u64, now_ms: u64) -> u64 {
+        let reference = last_input_ms.max(self.started_at_ms);
+        let age = now_ms.saturating_sub(reference);
+        self.idle_ms.saturating_sub(age)
+    }
+
+    pub fn decide(&mut self, input: &IdleCheckInput<'_>) -> IdleDecision {
+        let eligible = input
+            .mouse
+            .map(|m| {
+                m.backend == MouseBackendKind::Pulsar
+                    && is_wireless_crazylight(m.vendor_id, m.product_id)
+            })
+            .unwrap_or(false);
+
+        let signature = serde_json::json!([
+            input.mouse.map(|m| m.backend.as_str()),
+            input.mouse.map(|m| m.vendor_id),
+            input.mouse.map(|m| m.product_id),
+            input
+                .mouse
+                .and_then(|m| m.serial_number.as_deref())
+                .unwrap_or(""),
+            input.connection_token,
+            input.target_rate,
+            input.turbo_target,
+            input.enabled,
+            input.selection_key,
+        ])
+        .to_string();
+
+        let reference_ms = input.last_input_ms.max(self.started_at_ms);
+        let idle_age_ms = input.now_ms.saturating_sub(reference_ms);
+
+        let trusted = eligible
+            && input
+                .connection_token
+                .map(|s| !s.is_empty())
+                .unwrap_or(false)
+            && self.verified_signature.as_deref() == Some(signature.as_str());
+
+        let pause = trusted && input.monitor_ready && idle_age_ms >= self.idle_ms;
+        // Waking from idle (`self.paused == true`) always forces one full verification check.
+        let skip_verification = trusted && !pause && !self.paused;
+        let entered_idle = pause && !self.paused;
+        let resumed = !pause && self.paused;
+        self.paused = pause;
+
+        if !pause && !skip_verification {
+            self.verified_signature = None;
+        }
+
+        IdleDecision {
+            pause,
+            entered_idle,
+            resumed,
+            skip_verification,
+            idle_age_ms,
+            signature,
+            eligible,
+        }
+    }
+}
