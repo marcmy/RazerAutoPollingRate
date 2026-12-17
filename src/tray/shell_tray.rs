@@ -91,6 +91,102 @@ pub mod win32_tray {
         unsafe { RegisterWindowMessageW(PCWSTR(name.as_ptr())) }
     }
 
+    /// Displays the native Win32 popup context menu for `hwnd` without borrowing `ShellTrayIcon`,
+    /// so window procedures can drop any `RefCell` state borrows before entering `TrackPopupMenuEx`.
+    pub fn show_tray_context_menu(hwnd: HWND, state: &TrayMenuState) -> Option<u32> {
+        unsafe {
+            let hmenu = CreatePopupMenu().ok()?;
+
+            let settings_w = to_wide("Settings");
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                MENU_ID_SETTINGS as usize,
+                PCWSTR(settings_w.as_ptr()),
+            );
+
+            let enabled_label = if state.detection_enabled {
+                "Enabled"
+            } else {
+                "Disabled"
+            };
+            let enabled_w = to_wide(enabled_label);
+            let enabled_flags = MF_STRING
+                | if state.detection_enabled {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                };
+            let _ = AppendMenuW(
+                hmenu,
+                enabled_flags,
+                MENU_ID_TOGGLE_ENABLED as usize,
+                PCWSTR(enabled_w.as_ptr()),
+            );
+
+            let pick_label = if state.picking_window {
+                "Pick Window: press F3"
+            } else {
+                "Pick Window (F3 in game)"
+            };
+            let pick_w = to_wide(pick_label);
+            let pick_flags = MF_STRING
+                | if state.picking_window {
+                    MF_GRAYED
+                } else {
+                    windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS(0)
+                };
+            let _ = AppendMenuW(
+                hmenu,
+                pick_flags,
+                MENU_ID_PICK_WINDOW as usize,
+                PCWSTR(pick_w.as_ptr()),
+            );
+
+            let update_w = to_wide(&state.update_label);
+            let update_flags = MF_STRING
+                | if !state.update_enabled {
+                    MF_GRAYED
+                } else {
+                    windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS(0)
+                };
+            let _ = AppendMenuW(
+                hmenu,
+                update_flags,
+                MENU_ID_CHECK_UPDATES as usize,
+                PCWSTR(update_w.as_ptr()),
+            );
+
+            let exit_w = to_wide("Exit");
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                MENU_ID_EXIT as usize,
+                PCWSTR(exit_w.as_ptr()),
+            );
+
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = SetForegroundWindow(hwnd);
+            let cmd = TrackPopupMenuEx(
+                hmenu,
+                (TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD).0,
+                pt.x,
+                pt.y,
+                hwnd,
+                None,
+            );
+            let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = DestroyMenu(hmenu);
+
+            if cmd.0 > 0 {
+                Some(cmd.0 as u32)
+            } else {
+                None
+            }
+        }
+    }
+
     pub struct ShellTrayIcon {
         hwnd: HWND,
         uid: u32,
@@ -141,97 +237,7 @@ pub mod win32_tray {
         }
 
         pub fn show_context_menu(&self, state: &TrayMenuState) -> Option<u32> {
-            unsafe {
-                let hmenu = CreatePopupMenu().ok()?;
-
-                let settings_w = to_wide("Settings");
-                let _ = AppendMenuW(
-                    hmenu,
-                    MF_STRING,
-                    MENU_ID_SETTINGS as usize,
-                    PCWSTR(settings_w.as_ptr()),
-                );
-
-                let enabled_label = if state.detection_enabled {
-                    "Enabled"
-                } else {
-                    "Disabled"
-                };
-                let enabled_w = to_wide(enabled_label);
-                let enabled_flags = MF_STRING
-                    | if state.detection_enabled {
-                        MF_CHECKED
-                    } else {
-                        MF_UNCHECKED
-                    };
-                let _ = AppendMenuW(
-                    hmenu,
-                    enabled_flags,
-                    MENU_ID_TOGGLE_ENABLED as usize,
-                    PCWSTR(enabled_w.as_ptr()),
-                );
-
-                let pick_label = if state.picking_window {
-                    "Pick Window: press F3"
-                } else {
-                    "Pick Window (F3 in game)"
-                };
-                let pick_w = to_wide(pick_label);
-                let pick_flags = MF_STRING
-                    | if state.picking_window {
-                        MF_GRAYED
-                    } else {
-                        windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS(0)
-                    };
-                let _ = AppendMenuW(
-                    hmenu,
-                    pick_flags,
-                    MENU_ID_PICK_WINDOW as usize,
-                    PCWSTR(pick_w.as_ptr()),
-                );
-
-                let update_w = to_wide(&state.update_label);
-                let update_flags = MF_STRING
-                    | if !state.update_enabled {
-                        MF_GRAYED
-                    } else {
-                        windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS(0)
-                    };
-                let _ = AppendMenuW(
-                    hmenu,
-                    update_flags,
-                    MENU_ID_CHECK_UPDATES as usize,
-                    PCWSTR(update_w.as_ptr()),
-                );
-
-                let exit_w = to_wide("Exit");
-                let _ = AppendMenuW(
-                    hmenu,
-                    MF_STRING,
-                    MENU_ID_EXIT as usize,
-                    PCWSTR(exit_w.as_ptr()),
-                );
-
-                let mut pt = POINT::default();
-                let _ = GetCursorPos(&mut pt);
-                let _ = SetForegroundWindow(self.hwnd);
-                let cmd = TrackPopupMenuEx(
-                    hmenu,
-                    (TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD).0,
-                    pt.x,
-                    pt.y,
-                    self.hwnd,
-                    None,
-                );
-                let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-                let _ = DestroyMenu(hmenu);
-
-                if cmd.0 > 0 {
-                    Some(cmd.0 as u32)
-                } else {
-                    None
-                }
-            }
+            show_tray_context_menu(self.hwnd, state)
         }
 
         fn build_nid(&self) -> NOTIFYICONDATAW {

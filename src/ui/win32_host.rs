@@ -30,6 +30,7 @@ pub struct WindowControl {
 #[cfg(windows)]
 pub mod win32_impl {
     use super::*;
+    use std::cell::RefCell;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::sync::Once;
@@ -40,8 +41,8 @@ pub mod win32_impl {
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
-        InvalidateRect, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-        HBITMAP, HDC, PAINTSTRUCT, SRCCOPY,
+        InvalidateRect, SelectObject, ValidateRect, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        DIB_RGB_COLORS, HBITMAP, HDC, PAINTSTRUCT, SRCCOPY,
     };
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
     use windows::Win32::System::DataExchange::{
@@ -60,16 +61,16 @@ pub mod win32_impl {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetSystemMetrics,
-        GetWindowLongPtrW, KillTimer, LoadCursorW, LoadIconW, RegisterClassExW, SetCursor,
-        SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW,
-        CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
-        IDC_SIZENS, IDC_SIZEWE, MINMAXINFO, SM_CXSCREEN, SM_CYSCREEN, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOZORDER, SW_RESTORE, SW_SHOW, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
-        WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-        WM_NCCREATE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE,
-        WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_TOPMOST,
-        WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
+        GetWindowLongPtrW, KillTimer, LoadCursorW, LoadIconW, PostMessageW, RegisterClassExW,
+        SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM,
+        IDC_SIZEALL, IDC_SIZENS, IDC_SIZEWE, MINMAXINFO, SM_CXSCREEN, SM_CYSCREEN, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY,
+        WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+        WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+        WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
+        WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
     };
 
     use crate::platform::dialogs::open_external_url;
@@ -81,6 +82,7 @@ pub mod win32_impl {
     const WINDOW_CLASS_NAME: &str = "RAPR_NativeEguiWindowClass";
     const TIMER_REPAINT: usize = 1;
     const CF_UNICODETEXT: u32 = 13;
+    const WM_APP_FORCE_CLOSE: u32 = WM_APP + 2;
 
     fn to_wide(s: &str) -> Vec<u16> {
         OsStr::new(s)
@@ -194,6 +196,7 @@ pub mod win32_impl {
                 let w = (rc.right - rc.left).max(0) as usize;
                 let h = (rc.bottom - rc.top).max(0) as usize;
                 if w == 0 || h == 0 {
+                    let _ = ValidateRect(Some(hwnd), None);
                     return;
                 }
 
@@ -263,7 +266,8 @@ pub mod win32_impl {
                 self.renderer.free_textures(&full_output.textures_delta);
 
                 if control.close_requested {
-                    let _ = DestroyWindow(hwnd);
+                    // Post asynchronously so DestroyWindow/WM_DESTROY runs outside `paint_hwnd`.
+                    let _ = PostMessageW(Some(hwnd), WM_APP_FORCE_CLOSE, WPARAM(0), LPARAM(0));
                     return;
                 }
 
@@ -422,11 +426,74 @@ pub mod win32_impl {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
 
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut HostState;
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<HostState>;
         if ptr.is_null() {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
-        let state = &mut *ptr;
+
+        if msg == WM_APP_FORCE_CLOSE {
+            let _ = DestroyWindow(hwnd);
+            return LRESULT(0);
+        }
+
+        if msg == WM_DESTROY {
+            let _ = KillTimer(Some(hwnd), TIMER_REPAINT);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let boxed = Box::from_raw(ptr);
+            let mut host = boxed.into_inner();
+            host.content.on_closed();
+            // Dropping `host` frees egui::Context, SoftwareRenderer, textures, and DibSurface!
+            drop(host);
+            return LRESULT(0);
+        }
+
+        if msg == WM_CLOSE {
+            let closable = (*ptr)
+                .try_borrow()
+                .map(|s| s.config.closable)
+                .unwrap_or(false);
+            if !closable {
+                return LRESULT(0);
+            }
+            let _ = DestroyWindow(hwnd);
+            return LRESULT(0);
+        }
+
+        if msg == WM_SETCURSOR {
+            // Only override cursor inside the client area (HTCLIENT == 1)
+            if (lparam.0 & 0xFFFF) as u32 == 1 {
+                if let Ok(state) = (*ptr).try_borrow() {
+                    let cursor_res = match state.current_cursor {
+                        egui::CursorIcon::PointingHand => IDC_HAND,
+                        egui::CursorIcon::Text => IDC_IBEAM,
+                        egui::CursorIcon::ResizeHorizontal => IDC_SIZEWE,
+                        egui::CursorIcon::ResizeVertical => IDC_SIZENS,
+                        egui::CursorIcon::Move
+                        | egui::CursorIcon::Grab
+                        | egui::CursorIcon::Grabbing => IDC_SIZEALL,
+                        _ => IDC_ARROW,
+                    };
+                    drop(state);
+                    if let Ok(hcur) = LoadCursorW(None, cursor_res) {
+                        SetCursor(Some(hcur));
+                    }
+                    return LRESULT(1);
+                }
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+
+        let Ok(mut state) = (*ptr).try_borrow_mut() else {
+            // Re-entrant message during modal dialog (e.g. IFileOpenDialog) inside paint_hwnd:
+            // validate paint rect cleanly without re-entering egui::Context::run.
+            if msg == WM_PAINT {
+                let mut ps = PAINTSTRUCT::default();
+                let _ = BeginPaint(hwnd, &mut ps);
+                let _ = EndPaint(hwnd, &ps);
+                return LRESULT(0);
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        };
 
         match msg {
             WM_ERASEBKGND => LRESULT(1),
@@ -449,6 +516,7 @@ pub mod win32_impl {
                 let new_dpi = (wparam.0 & 0xFFFF) as u32;
                 state.dpi = new_dpi.max(96);
                 let suggested = &*(lparam.0 as *const RECT);
+                drop(state);
                 let _ = SetWindowPos(
                     hwnd,
                     None,
@@ -489,17 +557,18 @@ pub mod win32_impl {
                     WM_MBUTTONDOWN => (PointerButton::Middle, true),
                     _ => (PointerButton::Middle, false),
                 };
-                if pressed {
-                    SetCapture(hwnd);
-                } else {
-                    let _ = ReleaseCapture();
-                }
                 state.events.push(Event::PointerButton {
                     pos,
                     button,
                     pressed,
                     modifiers: current_modifiers(),
                 });
+                drop(state);
+                if pressed {
+                    SetCapture(hwnd);
+                } else {
+                    let _ = ReleaseCapture();
+                }
                 request_repaint(hwnd);
                 LRESULT(0)
             }
@@ -586,43 +655,10 @@ pub mod win32_impl {
                 request_repaint(hwnd);
                 LRESULT(0)
             }
-            WM_SETCURSOR => {
-                // Only override cursor inside the client area (HTCLIENT == 1)
-                if (lparam.0 & 0xFFFF) as u32 == 1 {
-                    let cursor_res = match state.current_cursor {
-                        egui::CursorIcon::PointingHand => IDC_HAND,
-                        egui::CursorIcon::Text => IDC_IBEAM,
-                        egui::CursorIcon::ResizeHorizontal => IDC_SIZEWE,
-                        egui::CursorIcon::ResizeVertical => IDC_SIZENS,
-                        egui::CursorIcon::Move
-                        | egui::CursorIcon::Grab
-                        | egui::CursorIcon::Grabbing => IDC_SIZEALL,
-                        _ => IDC_ARROW,
-                    };
-                    if let Ok(hcur) = LoadCursorW(None, cursor_res) {
-                        SetCursor(Some(hcur));
-                    }
-                    return LRESULT(1);
-                }
+            _ => {
+                drop(state);
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
-            WM_CLOSE => {
-                if !state.config.closable {
-                    return LRESULT(0);
-                }
-                let _ = DestroyWindow(hwnd);
-                LRESULT(0)
-            }
-            WM_DESTROY => {
-                let _ = KillTimer(Some(hwnd), TIMER_REPAINT);
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                let mut boxed = Box::from_raw(ptr);
-                boxed.content.on_closed();
-                // Dropping `boxed` frees egui::Context, SoftwareRenderer, textures, and DibSurface!
-                drop(boxed);
-                LRESULT(0)
-            }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
 
@@ -658,7 +694,7 @@ pub mod win32_impl {
         let ctx = egui::Context::default();
         let palette = configure_egui_context(&ctx, dark);
 
-        let state = Box::new(HostState {
+        let state = Box::new(RefCell::new(HostState {
             config: config.clone(),
             ctx,
             palette,
@@ -671,7 +707,7 @@ pub mod win32_impl {
             pending_high_surrogate: None,
             taskbar: None,
             content,
-        });
+        }));
 
         let mut style = WS_OVERLAPPED | WS_CAPTION;
         if config.closable || config.minimizable || config.maximizable {
@@ -724,7 +760,9 @@ pub mod win32_impl {
 
             // Adjust outer size to match exact requested client DIP dimensions at actual monitor DPI.
             let dpi = GetDpiForWindow(hwnd).max(96);
-            (*state_ptr).dpi = dpi;
+            if let Ok(mut s) = (*state_ptr).try_borrow_mut() {
+                s.dpi = dpi;
+            }
             let ppp = dpi as f32 / 96.0;
             let mut rect = RECT {
                 left: 0,

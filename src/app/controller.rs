@@ -1983,7 +1983,7 @@ pub fn run_native_app() -> i32 {
     use crate::process::win_events::ForegroundEventHook;
     use crate::tray::icons::create_hicon_from_bgra;
     use crate::tray::shell_tray::win32_tray::{
-        register_taskbar_created_msg, ShellTrayIcon, WM_TRAY_ICON,
+        register_taskbar_created_msg, show_tray_context_menu, ShellTrayIcon, WM_TRAY_ICON,
     };
     use crate::tray::shell_tray::{
         MENU_ID_CHECK_UPDATES, MENU_ID_EXIT, MENU_ID_PICK_WINDOW, MENU_ID_SETTINGS,
@@ -2149,16 +2149,47 @@ pub fn run_native_app() -> i32 {
         create_hicon_from_bgra(&bm).ok()
     }
 
-    fn open_settings_window(st: &mut DaemonUiState) {
-        if let Some(hwnd) = st.settings_hwnd {
+    fn with_tray_no_borrow(mut f: impl FnMut(&mut ShellTrayIcon)) {
+        let tray_opt = DAEMON_STATE.with(|slot| {
+            slot.try_borrow_mut()
+                .ok()
+                .and_then(|mut b| b.as_mut().and_then(|st| st.tray.take()))
+        });
+        if let Some(mut tray) = tray_opt {
+            f(&mut tray);
+            DAEMON_STATE.with(|slot| {
+                if let Ok(mut b) = slot.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        st.tray = Some(tray);
+                        return;
+                    }
+                }
+                tray.remove();
+            });
+        }
+    }
+
+    fn open_settings_window() {
+        let existing_or_shared = DAEMON_STATE.with(|slot| {
+            let Ok(b) = slot.try_borrow() else {
+                return None;
+            };
+            let st = b.as_ref()?;
+            Some((st.settings_hwnd, Arc::clone(&st.shared)))
+        });
+        let Some((existing_hwnd, shared)) = existing_or_shared else {
+            return;
+        };
+        if let Some(hwnd) = existing_hwnd {
             focus_existing_window(hwnd, false);
             return;
         }
-        let snapshot = st.shared.load_settings_snapshot();
-        let shared = Arc::clone(&st.shared);
-        let bridge = Arc::clone(&st.shared.settings_bridge);
-        let cfg_path = st.shared.paths.config_ini.clone();
-        let logs_dir = st.shared.paths.diagnostic_logs_dir.clone();
+
+        let snapshot = shared.load_settings_snapshot();
+        let shared_cb = Arc::clone(&shared);
+        let bridge = Arc::clone(&shared.settings_bridge);
+        let cfg_path = shared.paths.config_ini.clone();
+        let logs_dir = shared.paths.diagnostic_logs_dir.clone();
 
         let content = SettingsWindowContent::new(
             snapshot,
@@ -2167,24 +2198,28 @@ pub fn run_native_app() -> i32 {
             logs_dir,
             move |act| match act {
                 SettingsUiAction::Save { revision, payload } => {
-                    shared.post_worker(WorkerCommand::SaveSettings { revision, payload });
+                    shared_cb.post_worker(WorkerCommand::SaveSettings { revision, payload });
                 }
                 SettingsUiAction::RescanLibraries => {
-                    shared.post_worker(WorkerCommand::RescanLibraries);
+                    shared_cb.post_worker(WorkerCommand::RescanLibraries);
                 }
                 SettingsUiAction::CheckForUpdates => {
-                    shared.post_worker(WorkerCommand::CheckUpdates { manual: true });
+                    shared_cb.post_worker(WorkerCommand::CheckUpdates { manual: true });
                 }
                 SettingsUiAction::OpenConfigIni | SettingsUiAction::OpenDiagnosticLogs => {}
                 SettingsUiAction::WindowClosed => {
-                    shared.settings_window_open.store(false, Ordering::Relaxed);
-                    if let Ok(mut h) = shared.settings_hwnd.lock() {
+                    shared_cb
+                        .settings_window_open
+                        .store(false, Ordering::Relaxed);
+                    if let Ok(mut h) = shared_cb.settings_hwnd.lock() {
                         *h = 0;
                     }
-                    shared.post_worker(WorkerCommand::SettingsWindowOpen(false));
+                    shared_cb.post_worker(WorkerCommand::SettingsWindowOpen(false));
                     DAEMON_STATE.with(|slot| {
-                        if let Some(ref mut d) = *slot.borrow_mut() {
-                            d.settings_hwnd = None;
+                        if let Ok(mut b) = slot.try_borrow_mut() {
+                            if let Some(ref mut d) = *b {
+                                d.settings_hwnd = None;
+                            }
                         }
                     });
                 }
@@ -2204,21 +2239,31 @@ pub fn run_native_app() -> i32 {
             always_on_top: false,
         };
         if let Ok(hwnd) = create_egui_window(cfg, Box::new(content)) {
-            st.settings_hwnd = Some(hwnd);
-            st.shared
-                .settings_window_open
-                .store(true, Ordering::Relaxed);
-            if let Ok(mut h) = st.shared.settings_hwnd.lock() {
+            DAEMON_STATE.with(|slot| {
+                if let Ok(mut b) = slot.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        st.settings_hwnd = Some(hwnd);
+                    }
+                }
+            });
+            shared.settings_window_open.store(true, Ordering::Relaxed);
+            if let Ok(mut h) = shared.settings_hwnd.lock() {
                 *h = hwnd.0 as isize;
             }
-            st.shared
-                .post_worker(WorkerCommand::SettingsWindowOpen(true));
+            shared.post_worker(WorkerCommand::SettingsWindowOpen(true));
         }
     }
 
-    fn process_ui_notifications(st: &mut DaemonUiState, daemon_hwnd: HWND) {
-        let events = st
-            .shared
+    fn process_ui_notifications(daemon_hwnd: HWND) {
+        let Some(shared) = DAEMON_STATE.with(|slot| {
+            slot.try_borrow()
+                .ok()
+                .and_then(|b| b.as_ref().map(|st| Arc::clone(&st.shared)))
+        }) else {
+            return;
+        };
+
+        let events = shared
             .ui_events
             .lock()
             .map(|mut q| std::mem::take(&mut *q))
@@ -2235,38 +2280,49 @@ pub fn run_native_app() -> i32 {
                     has_device,
                     menu: _,
                 } => {
-                    let hicon = build_tray_hicon(
-                        &st.icon_cache,
-                        &icon_name,
-                        rate_for_battery,
-                        battery_percent,
-                        charging,
-                        has_device,
-                    );
-                    if let Some(tray) = &mut st.tray {
-                        tray.update(hicon, &tooltip);
-                    }
+                    let hicon = DAEMON_STATE.with(|slot| {
+                        slot.try_borrow().ok().and_then(|b| {
+                            b.as_ref().and_then(|st| {
+                                build_tray_hicon(
+                                    &st.icon_cache,
+                                    &icon_name,
+                                    rate_for_battery,
+                                    battery_percent,
+                                    charging,
+                                    has_device,
+                                )
+                            })
+                        })
+                    });
+                    with_tray_no_borrow(|tray| tray.update(hicon, &tooltip));
                 }
                 UiNotification::ShowUpdatePrompt {
                     release,
                     current_version,
                 } => {
-                    if let Some(hwnd) = st.prompt_hwnd {
+                    let existing = DAEMON_STATE.with(|slot| {
+                        slot.try_borrow()
+                            .ok()
+                            .and_then(|b| b.as_ref().and_then(|st| st.prompt_hwnd))
+                    });
+                    if let Some(hwnd) = existing {
                         focus_existing_window(hwnd, true);
                         continue;
                     }
-                    let shared = Arc::clone(&st.shared);
+                    let shared_cb = Arc::clone(&shared);
                     let rel_clone = release.clone();
                     let content = UpdatePromptContent::new(
                         release.tag_name.clone(),
                         current_version,
                         move |install| {
                             DAEMON_STATE.with(|slot| {
-                                if let Some(ref mut d) = *slot.borrow_mut() {
-                                    d.prompt_hwnd = None;
+                                if let Ok(mut b) = slot.try_borrow_mut() {
+                                    if let Some(ref mut d) = *b {
+                                        d.prompt_hwnd = None;
+                                    }
                                 }
                             });
-                            shared.post_worker(WorkerCommand::PromptAnswered {
+                            shared_cb.post_worker(WorkerCommand::PromptAnswered {
                                 release: rel_clone,
                                 install,
                             });
@@ -2285,15 +2341,27 @@ pub fn run_native_app() -> i32 {
                         always_on_top: true,
                     };
                     if let Ok(hwnd) = create_egui_window(cfg, Box::new(content)) {
-                        st.prompt_hwnd = Some(hwnd);
+                        DAEMON_STATE.with(|slot| {
+                            if let Ok(mut b) = slot.try_borrow_mut() {
+                                if let Some(st) = b.as_mut() {
+                                    st.prompt_hwnd = Some(hwnd);
+                                }
+                            }
+                        });
                     }
                 }
                 UiNotification::ShowUpdateProgress { version: _ } => {
-                    if st.progress_hwnd.is_some() {
+                    let already_open = DAEMON_STATE.with(|slot| {
+                        slot.try_borrow()
+                            .ok()
+                            .and_then(|b| b.as_ref().map(|st| st.progress_hwnd.is_some()))
+                            .unwrap_or(false)
+                    });
+                    if already_open {
                         continue;
                     }
                     let content =
-                        UpdateProgressContent::new(Arc::clone(&st.shared.update_progress_state));
+                        UpdateProgressContent::new(Arc::clone(&shared.update_progress_state));
                     let cfg = WindowConfig {
                         title: "Razer Auto Polling Rate Update".to_string(),
                         width: 420,
@@ -2307,34 +2375,52 @@ pub fn run_native_app() -> i32 {
                         always_on_top: false,
                     };
                     if let Ok(hwnd) = create_egui_window(cfg, Box::new(content)) {
-                        st.progress_hwnd = Some(hwnd);
-                        if let Ok(mut h) = st.shared.progress_hwnd.lock() {
+                        DAEMON_STATE.with(|slot| {
+                            if let Ok(mut b) = slot.try_borrow_mut() {
+                                if let Some(st) = b.as_mut() {
+                                    st.progress_hwnd = Some(hwnd);
+                                }
+                            }
+                        });
+                        if let Ok(mut h) = shared.progress_hwnd.lock() {
                             *h = hwnd.0 as isize;
                         }
                     }
                 }
                 UiNotification::CloseUpdateProgress => {
-                    if let Some(hwnd) = st.progress_hwnd.take() {
-                        if let Ok(mut h) = st.shared.progress_hwnd.lock() {
+                    let progress_hwnd = DAEMON_STATE.with(|slot| {
+                        slot.try_borrow_mut()
+                            .ok()
+                            .and_then(|mut b| b.as_mut().and_then(|st| st.progress_hwnd.take()))
+                    });
+                    if let Some(hwnd) = progress_hwnd {
+                        if let Ok(mut h) = shared.progress_hwnd.lock() {
                             *h = 0;
                         }
                         destroy_egui_window(hwnd);
                     }
                 }
                 UiNotification::ShowUpdateChangelog { releases } => {
-                    if let Some(hwnd) = st.changelog_hwnd {
+                    let existing = DAEMON_STATE.with(|slot| {
+                        slot.try_borrow()
+                            .ok()
+                            .and_then(|b| b.as_ref().and_then(|st| st.changelog_hwnd))
+                    });
+                    if let Some(hwnd) = existing {
                         focus_existing_window(hwnd, false);
                         continue;
                     }
                     let content = UpdateChangelogContent::new(releases, || {
                         DAEMON_STATE.with(|slot| {
-                            if let Some(ref mut d) = *slot.borrow_mut() {
-                                d.changelog_hwnd = None;
+                            if let Ok(mut b) = slot.try_borrow_mut() {
+                                if let Some(ref mut d) = *b {
+                                    d.changelog_hwnd = None;
+                                }
                             }
                         });
                     });
                     let cfg = WindowConfig {
-                        title: format!("What's New - {}", st.shared.app_display_version),
+                        title: format!("What's New - {}", shared.app_display_version),
                         width: 580,
                         height: 620,
                         min_width: Some(460),
@@ -2346,7 +2432,13 @@ pub fn run_native_app() -> i32 {
                         always_on_top: false,
                     };
                     if let Ok(hwnd) = create_egui_window(cfg, Box::new(content)) {
-                        st.changelog_hwnd = Some(hwnd);
+                        DAEMON_STATE.with(|slot| {
+                            if let Ok(mut b) = slot.try_borrow_mut() {
+                                if let Some(st) = b.as_mut() {
+                                    st.changelog_hwnd = Some(hwnd);
+                                }
+                            }
+                        });
                     }
                 }
                 UiNotification::ShowMessageBox {
@@ -2357,21 +2449,33 @@ pub fn run_native_app() -> i32 {
                     show_message_box(&title, &message, is_error);
                 }
                 UiNotification::QuitApp => {
-                    if let Some(hwnd) = st.progress_hwnd.take() {
+                    let (progress_h, settings_h, prompt_h, changelog_h) =
+                        DAEMON_STATE.with(|slot| {
+                            if let Ok(mut b) = slot.try_borrow_mut() {
+                                if let Some(st) = b.as_mut() {
+                                    return (
+                                        st.progress_hwnd.take(),
+                                        st.settings_hwnd.take(),
+                                        st.prompt_hwnd.take(),
+                                        st.changelog_hwnd.take(),
+                                    );
+                                }
+                            }
+                            (None, None, None, None)
+                        });
+                    if let Some(hwnd) = progress_h {
                         destroy_egui_window(hwnd);
                     }
-                    if let Some(hwnd) = st.settings_hwnd.take() {
+                    if let Some(hwnd) = settings_h {
                         destroy_egui_window(hwnd);
                     }
-                    if let Some(hwnd) = st.prompt_hwnd.take() {
+                    if let Some(hwnd) = prompt_h {
                         destroy_egui_window(hwnd);
                     }
-                    if let Some(hwnd) = st.changelog_hwnd.take() {
+                    if let Some(hwnd) = changelog_h {
                         destroy_egui_window(hwnd);
                     }
-                    if let Some(tray) = &mut st.tray {
-                        tray.remove();
-                    }
+                    with_tray_no_borrow(|tray| tray.remove());
                     unregister_pick_window_f3(daemon_hwnd);
                     unsafe {
                         PostQuitMessage(0);
@@ -2387,133 +2491,159 @@ pub fn run_native_app() -> i32 {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        DAEMON_STATE.with(|slot| {
-            let mut borrow = slot.borrow_mut();
-            let Some(st) = borrow.as_mut() else {
-                return DefWindowProcW(hwnd, msg, wparam, lparam);
-            };
+        let taskbar_created_msg = DAEMON_STATE.with(|slot| {
+            slot.try_borrow()
+                .ok()
+                .and_then(|b| b.as_ref().map(|st| st.taskbar_created_msg))
+                .unwrap_or(0)
+        });
+        if taskbar_created_msg != 0 && msg == taskbar_created_msg {
+            with_tray_no_borrow(|tray| {
+                let _ = tray.add_to_shell();
+            });
+            return LRESULT(0);
+        }
 
-            if msg == st.taskbar_created_msg && st.taskbar_created_msg != 0 {
-                if let Some(tray) = &mut st.tray {
-                    let _ = tray.add_to_shell();
-                }
-                return LRESULT(0);
+        match msg {
+            WM_APP_BACKEND_NOTIFY => {
+                process_ui_notifications(hwnd);
+                LRESULT(0)
             }
-
-            match msg {
-                WM_APP_BACKEND_NOTIFY => {
-                    process_ui_notifications(st, hwnd);
-                    LRESULT(0)
-                }
-                WM_INPUT => {
+            WM_INPUT => {
+                let maybe_post = DAEMON_STATE.with(|slot| {
+                    let mut b = slot.try_borrow_mut().ok()?;
+                    let st = b.as_mut()?;
                     let now_ms = monotonic_ms(st.shared.start_instant);
-                    if let Some(ev) = handle_wm_input(lparam, &mut st.raw_filter, now_ms) {
-                        st.shared.post_worker(WorkerCommand::RawMouse(ev));
+                    let ev = handle_wm_input(lparam, &mut st.raw_filter, now_ms)?;
+                    Some((Arc::clone(&st.shared), ev))
+                });
+                if let Some((shared, ev)) = maybe_post {
+                    shared.post_worker(WorkerCommand::RawMouse(ev));
+                }
+                LRESULT(0)
+            }
+            WM_INPUT_DEVICE_CHANGE => {
+                let shared = DAEMON_STATE.with(|slot| {
+                    slot.try_borrow()
+                        .ok()
+                        .and_then(|b| b.as_ref().map(|st| Arc::clone(&st.shared)))
+                });
+                if let Some(shared) = shared {
+                    shared.post_worker(WorkerCommand::RawMouse(RawMouseEvent::DeviceChange));
+                }
+                LRESULT(0)
+            }
+            WM_DEVICECHANGE => {
+                let code = wparam.0 as u32;
+                if code == DBT_DEVICEARRIVAL || code == DBT_DEVICEREMOVECOMPLETE {
+                    let shared = DAEMON_STATE.with(|slot| {
+                        slot.try_borrow()
+                            .ok()
+                            .and_then(|b| b.as_ref().map(|st| Arc::clone(&st.shared)))
+                    });
+                    if let Some(shared) = shared {
+                        shared.post_worker(WorkerCommand::DeviceChanged);
                     }
-                    LRESULT(0)
                 }
-                WM_INPUT_DEVICE_CHANGE => {
-                    st.shared
-                        .post_worker(WorkerCommand::RawMouse(RawMouseEvent::DeviceChange));
-                    LRESULT(0)
-                }
-                WM_DEVICECHANGE => {
-                    let code = wparam.0 as u32;
-                    if code == DBT_DEVICEARRIVAL || code == DBT_DEVICEREMOVECOMPLETE {
-                        st.shared.post_worker(WorkerCommand::DeviceChanged);
-                    }
-                    LRESULT(0)
-                }
-                WM_HOTKEY => {
+                LRESULT(0)
+            }
+            WM_HOTKEY => {
+                let shared = DAEMON_STATE.with(|slot| {
+                    slot.try_borrow()
+                        .ok()
+                        .and_then(|b| b.as_ref().map(|st| Arc::clone(&st.shared)))
+                });
+                if let Some(shared) = shared {
                     if wparam.0 as i32 == HOTKEY_ID_PICK_WINDOW
-                        && st.shared.picking_window.swap(false, Ordering::Relaxed)
+                        && shared.picking_window.swap(false, Ordering::Relaxed)
                     {
                         unregister_pick_window_f3(hwnd);
                         if let Some(fg) = get_foreground_process_snapshot() {
-                            st.shared.post_worker(WorkerCommand::PickWindowCaptured(fg));
-                        } else if let Some(tray) = &mut st.tray {
-                            tray.update(None, "Pick Window failed: Could not identify the focused process");
+                            shared.post_worker(WorkerCommand::PickWindowCaptured(fg));
+                        } else {
+                            with_tray_no_borrow(|tray| {
+                                tray.update(
+                                    None,
+                                    "Pick Window failed: Could not identify the focused process",
+                                );
+                            });
                         }
                     }
-                    LRESULT(0)
                 }
-                WM_TRAY_ICON => {
-                    let mouse_msg = (lparam.0 & 0xFFFF) as u32;
-                    if mouse_msg == WM_LBUTTONUP || mouse_msg == WM_RBUTTONUP {
+                LRESULT(0)
+            }
+            WM_TRAY_ICON => {
+                let mouse_msg = (lparam.0 & 0xFFFF) as u32;
+                if mouse_msg == WM_LBUTTONUP || mouse_msg == WM_RBUTTONUP {
+                    let info = DAEMON_STATE.with(|slot| {
+                        let b = slot.try_borrow().ok()?;
+                        let st = b.as_ref()?;
                         let menu_state = st
                             .shared
                             .tray_menu_state
                             .lock()
                             .map(|m| m.clone())
                             .unwrap_or_default();
-                        let selected_cmd = st
-                            .tray
-                            .as_ref()
-                            .and_then(|tray| tray.show_context_menu(&menu_state));
-                        match selected_cmd {
-                            Some(MENU_ID_SETTINGS) => open_settings_window(st),
-                            Some(MENU_ID_TOGGLE_ENABLED) => {
-                                let next = !menu_state.detection_enabled;
-                                if let Ok(mut m) = st.shared.tray_menu_state.lock() {
-                                    m.detection_enabled = next;
-                                }
-                                st.shared.post_worker(WorkerCommand::ToggleDetection(next));
-                            }
-                            Some(MENU_ID_PICK_WINDOW) => {
-                                if register_pick_window_f3(hwnd) {
-                                    st.shared.picking_window.store(true, Ordering::Relaxed);
-                                    if let Ok(mut m) = st.shared.tray_menu_state.lock() {
-                                        m.picking_window = true;
-                                    }
-                                    let default_rate = read_app_config(&st.shared.paths.config_ini)
-                                        .settings
-                                        .default_game_polling_rate;
-                                    if let Some(tray) = &mut st.tray {
-                                        let loading =
-                                            load_loading_icon(PixelFormat::Bgra)
-                                                .ok()
-                                                .and_then(|b| create_hicon_from_bgra(&b).ok());
-                                        tray.update(
-                                            loading,
-                                            &format!(
-                                                "Focus the app or game, then press F3 to add it at {default_rate} Hz"
-                                            ),
-                                        );
-                                    }
-                                } else {
-                                    st.shared
-                                        .error_logger
-                                        .log("failed to register F3 for window picking", true);
-                                    if let Some(tray) = &mut st.tray {
-                                        tray.update(
-                                            None,
-                                            "Could not register F3 for window picking",
-                                        );
-                                    }
-                                }
-                            }
-                            Some(MENU_ID_CHECK_UPDATES) => {
-                                st.shared
-                                    .post_worker(WorkerCommand::CheckUpdates { manual: true });
-                            }
-                            Some(MENU_ID_EXIT) => {
-                                st.shared.post_worker(WorkerCommand::Shutdown);
-                                // Wait briefly for backend worker to turn Turbo off & close HID handles,
-                                // then quit cleanly.
-                                if let Some(tray) = &mut st.tray {
-                                    tray.remove();
-                                }
-                                unregister_pick_window_f3(hwnd);
-                                PostQuitMessage(0);
-                            }
-                            _ => {}
-                        }
+                        Some((Arc::clone(&st.shared), menu_state, st.tray.is_some()))
+                    });
+                    let Some((shared, menu_state, has_tray)) = info else {
+                        return LRESULT(0);
+                    };
+                    if !has_tray {
+                        return LRESULT(0);
                     }
-                    LRESULT(0)
+                    // ZERO DAEMON_STATE borrows held while TrackPopupMenuEx runs its modal loop!
+                    let selected_cmd = show_tray_context_menu(hwnd, &menu_state);
+                    match selected_cmd {
+                        Some(MENU_ID_SETTINGS) => open_settings_window(),
+                        Some(MENU_ID_TOGGLE_ENABLED) => {
+                            let next = !menu_state.detection_enabled;
+                            if let Ok(mut m) = shared.tray_menu_state.lock() {
+                                m.detection_enabled = next;
+                            }
+                            shared.post_worker(WorkerCommand::ToggleDetection(next));
+                        }
+                        Some(MENU_ID_PICK_WINDOW) => {
+                            if register_pick_window_f3(hwnd) {
+                                shared.picking_window.store(true, Ordering::Relaxed);
+                                if let Ok(mut m) = shared.tray_menu_state.lock() {
+                                    m.picking_window = true;
+                                }
+                                let default_rate = read_app_config(&shared.paths.config_ini)
+                                    .settings
+                                    .default_game_polling_rate;
+                                let loading = load_loading_icon(PixelFormat::Bgra)
+                                    .ok()
+                                    .and_then(|b| create_hicon_from_bgra(&b).ok());
+                                let msg = format!(
+                                    "Focus the app or game, then press F3 to add it at {default_rate} Hz"
+                                );
+                                with_tray_no_borrow(|tray| tray.update(loading, &msg));
+                            } else {
+                                shared
+                                    .error_logger
+                                    .log("failed to register F3 for window picking", true);
+                                with_tray_no_borrow(|tray| {
+                                    tray.update(None, "Could not register F3 for window picking");
+                                });
+                            }
+                        }
+                        Some(MENU_ID_CHECK_UPDATES) => {
+                            shared.post_worker(WorkerCommand::CheckUpdates { manual: true });
+                        }
+                        Some(MENU_ID_EXIT) => {
+                            shared.post_worker(WorkerCommand::Shutdown);
+                            with_tray_no_borrow(|tray| tray.remove());
+                            unregister_pick_window_f3(hwnd);
+                            PostQuitMessage(0);
+                        }
+                        _ => {}
+                    }
                 }
-                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+                LRESULT(0)
             }
-        })
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
     }
 
     let class_name: Vec<u16> = OsStr::new("RAPR_DaemonMessageWindow")
