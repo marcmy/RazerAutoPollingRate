@@ -426,3 +426,11 @@ jobs:
           }
 
           "Published $env:ROLLING_TAG from main commit $env:GITHUB_SHA and marked it Latest." >> $env:GITHUB_STEP_SUMMARY
+
+  trigger-scoop-excavator:
+    name: Scoop Bucket Excavator
+    needs: [build-windows, publish-rolling-release]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.build-windows.outputs.rolling_release == 'true' && needs.publish-rolling-release.result == 'success'
+    permissions:
+      actions: read
+    uses: ./.github/workflows/scoop-excavator.yml
