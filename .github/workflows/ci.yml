@@ -5,6 +5,24 @@ on:
     branches:
       - main
       - 'marc/**'
+    paths-ignore:
+      - '.github/**'
+      - 'docs/**'
+      - 'README'
+      - 'README.*'
+      - 'CHANGELOG'
+      - 'CHANGELOG.*'
+      - 'CONTRIBUTING'
+      - 'CONTRIBUTING.*'
+      - 'SECURITY'
+      - 'SECURITY.*'
+      - 'RELEASING'
+      - 'RELEASING.*'
+      - 'LICENSE'
+      - 'LICENSE.*'
+      - '.gitignore'
+      - '.editorconfig'
+      - 'AGENTS.md'
   pull_request:
   workflow_dispatch:
 
@@ -37,7 +55,52 @@ jobs:
           advanced-security: false
           annotations: true
 
+  classify:
+    name: Check whether Rust CI is needed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      run_ci: ${{ steps.changes.outputs.run_ci }}
+    steps:
+      - name: Check out repository
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Classify changed files
+        id: changes
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
+            echo 'run_ci=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          [[ "$BASE_SHA" =~ ^[0-9a-fA-F]{40}$ ]]
+          changed="$(mktemp)"
+          trap 'rm -f "$changed"' EXIT
+          git diff --name-only --no-renames -z "$BASE_SHA" "$GITHUB_SHA" > "$changed"
+          ignored='^(\.github/|docs/|(README|CHANGELOG|CONTRIBUTING|SECURITY|RELEASING|LICENSE)(\.[^/]*)?$|\.gitignore$|\.editorconfig$|AGENTS\.md$)'
+          run_ci=false
+          while IFS= read -r -d '' path; do
+            if [[ ! "$path" =~ $ignored ]]; then
+              run_ci=true
+              break
+            fi
+          done < "$changed"
+          echo "run_ci=$run_ci" >> "$GITHUB_OUTPUT"
+          if [[ "$run_ci" == false ]]; then
+            echo 'Documentation, workflow, or metadata-only change; skipping Rust CI.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   audit:
+    needs: classify
+    if: needs.classify.outputs.run_ci == 'true'
     name: Cargo Audit
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -66,6 +129,8 @@ jobs:
           "$audit_dir/cargo-audit" audit --file "$GITHUB_WORKSPACE/Cargo.lock"
 
   test:
+    needs: classify
+    if: needs.classify.outputs.run_ci == 'true'
     runs-on: windows-2022
     timeout-minutes: 20
     permissions:
