@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
+use jiff::{civil::DateTime, tz::TimeZone};
 use serde::{Deserialize, Serialize};
 
 use crate::process::matching::SelectionSource;
@@ -40,10 +40,21 @@ pub fn parse_rolling_version(raw: &str) -> Option<RollingVersion> {
     let hour: u32 = trimmed[9..11].parse().ok()?;
     let minute: u32 = trimmed[11..13].parse().ok()?;
 
-    let date = NaiveDate::from_ymd_opt(year as i32, month, day)?;
-    let time = NaiveTime::from_hms_opt(hour, minute, 0)?;
-    let dt = NaiveDateTime::new(date, time);
-    let timestamp_ms = dt.and_utc().timestamp_millis();
+    let dt = DateTime::new(
+        year as i16,
+        month as i8,
+        day as i8,
+        hour as i8,
+        minute as i8,
+        0,
+        0,
+    )
+    .ok()?;
+    let timestamp_ms = dt
+        .to_zoned(TimeZone::UTC)
+        .ok()?
+        .timestamp()
+        .as_millisecond();
 
     Some(RollingVersion {
         value: trimmed.to_string(),

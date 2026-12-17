@@ -3,17 +3,17 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Local, Utc};
+use jiff::{tz::TimeZone, Timestamp, Zoned};
 use serde_json::{Map, Value};
 
 pub const DEFAULT_MAX_LOG_FILES: usize = 10;
 
-pub fn format_log_date(timestamp: DateTime<Local>) -> String {
-    timestamp.format("%m-%d-%Y").to_string()
+pub fn format_log_date(timestamp: Zoned) -> String {
+    timestamp.strftime("%m-%d-%Y").to_string()
 }
 
-pub fn format_log_date_utc(timestamp: DateTime<Utc>) -> String {
-    timestamp.format("%m-%d-%Y").to_string()
+pub fn format_log_date_utc(timestamp: Timestamp) -> String {
+    timestamp.strftime("%m-%d-%Y").to_string()
 }
 
 pub fn sanitize_log_name(program: &str) -> String {
@@ -79,7 +79,7 @@ impl DiagnosticLogger {
         enabled: bool,
         verbose: bool,
         running_selection: Option<&DiagnosticSessionTarget>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) {
         self.verbose = enabled && verbose;
         if !enabled {
@@ -108,9 +108,9 @@ impl DiagnosticLogger {
         self.start(program, running_selection.map(|s| s.target_rate), now);
     }
 
-    fn start(&mut self, program: &str, target_rate: Option<u32>, now: DateTime<Utc>) {
+    fn start(&mut self, program: &str, target_rate: Option<u32>, now: Timestamp) {
         let _ = fs::create_dir_all(&self.log_directory);
-        let date_prefix = format_log_date(now.with_timezone(&Local));
+        let date_prefix = format_log_date(now.to_zoned(TimeZone::system()));
         let safe_name = sanitize_log_name(program);
         let file_name = format!("{date_prefix}-{safe_name}.txt");
         let file_path = self.log_directory.join(file_name);
@@ -129,7 +129,7 @@ impl DiagnosticLogger {
         self.prune_logs();
     }
 
-    pub fn stop(&mut self, now: DateTime<Utc>, reason: &str) {
+    pub fn stop(&mut self, now: Timestamp, reason: &str) {
         if self.active_file_path.is_some() {
             let mut details = Map::new();
             details.insert("reason".to_string(), Value::String(reason.to_string()));
@@ -146,7 +146,7 @@ impl DiagnosticLogger {
         details: &Map<String, Value>,
         verbose: bool,
         dedup_key: Option<&str>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) {
         if self.active_file_path.is_none() {
             return;
@@ -164,11 +164,11 @@ impl DiagnosticLogger {
         self.write_line(now, event_name, details);
     }
 
-    fn write_line(&self, now: DateTime<Utc>, event_name: &str, details: &Map<String, Value>) {
+    fn write_line(&self, now: Timestamp, event_name: &str, details: &Map<String, Value>) {
         let Some(file_path) = &self.active_file_path else {
             return;
         };
-        let ts = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let ts = now.strftime("%Y-%m-%dT%H:%M:%S%.3fZ");
         let mut line = format!("[{ts}] {event_name}");
         for (k, v) in details {
             if v.is_null() {

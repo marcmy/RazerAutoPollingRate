@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use chrono::Utc;
+use jiff::Timestamp;
 use serde_json::{Map, Value};
 
 use crate::app::state::{
@@ -544,7 +544,7 @@ impl BackendEngine {
         key: Option<&str>,
     ) {
         self.diagnostic_logger
-            .record(event, &details, verbose, key, Utc::now());
+            .record(event, &details, verbose, key, Timestamp::now());
     }
 
     fn run_guarded_check(&mut self, first_run: bool) {
@@ -611,7 +611,7 @@ impl BackendEngine {
         let mut logging_matched: Option<String> = None;
         if !self.settings.diagnostic_logging {
             self.diagnostic_logger
-                .update_session(false, false, None, Utc::now());
+                .update_session(false, false, None, Timestamp::now());
         } else if let Some(ref procs) = running_processes {
             let sel = select_target_polling_rate(
                 &active_entries,
@@ -628,7 +628,7 @@ impl BackendEngine {
                 true,
                 self.settings.verbose_diagnostic_logging,
                 Some(&target),
-                Utc::now(),
+                Timestamp::now(),
             );
         } else if let Some(ref err_msg) = running_error {
             let mut m = Map::new();
@@ -1994,7 +1994,8 @@ impl BackendEngine {
             self.check_polling_rate(false);
         }
         close_all_native_hid_output_handles();
-        self.diagnostic_logger.stop(Utc::now(), "app quitting");
+        self.diagnostic_logger
+            .stop(Timestamp::now(), "app quitting");
     }
 }
 

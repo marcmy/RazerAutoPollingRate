@@ -2,7 +2,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use chrono::Local;
+use jiff::Zoned;
 
 pub const ERROR_LOG_MAX_BYTES: u64 = 1024 * 1024;
 
@@ -44,8 +44,8 @@ impl ErrorLogger {
                 let _ = fs::rename(&self.path, &backup_path);
             }
         }
-        let now = Local::now();
-        let time_str = now.format("%H:%M");
+        let now = Zoned::now();
+        let time_str = now.strftime("%H:%M");
         let level = if is_error { "ERROR: " } else { "LOG: " };
         let line = format!("[ {time_str} ] {level}{message}\n");
         if let Ok(mut file) = OpenOptions::new()
