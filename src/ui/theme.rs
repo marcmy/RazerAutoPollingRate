@@ -2,8 +2,20 @@ use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke,
 
 pub const RAZER_GREEN: Color32 = Color32::from_rgb(0x44, 0xD6, 0x2C);
 pub const RAZER_GREEN_DARK: Color32 = Color32::from_rgb(0x2E, 0xA8, 0x1B);
-pub const DANGER_RED: Color32 = Color32::from_rgb(0xE0, 0x52, 0x52);
+pub const DANGER_RED: Color32 = Color32::from_rgb(0xF9, 0x70, 0x66);
 pub const AMBER_WARN: Color32 = Color32::from_rgb(0xF0, 0xA8, 0x30);
+pub const TURBO_BLUE: Color32 = Color32::from_rgb(0x4E, 0xB8, 0xFF);
+
+/// Exact sRGB color interpolation matching CSS `color-mix(in srgb, tint W%, base)`.
+/// Returns an opaque `Color32` so tinted pills/cards never suffer from linear-alpha blowout.
+pub fn mix_rgb(base: Color32, tint: Color32, weight: f32) -> Color32 {
+    let w = weight.clamp(0.0, 1.0);
+    let inv = 1.0 - w;
+    let r = (f32::from(base.r()) * inv + f32::from(tint.r()) * w + 0.5).clamp(0.0, 255.0) as u8;
+    let g = (f32::from(base.g()) * inv + f32::from(tint.g()) * w + 0.5).clamp(0.0, 255.0) as u8;
+    let b = (f32::from(base.b()) * inv + f32::from(tint.b()) * w + 0.5).clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(r, g, b)
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct AppPalette {
@@ -14,47 +26,69 @@ pub struct AppPalette {
     pub bg_card_hover: Color32,
     pub bg_input: Color32,
     pub border: Color32,
+    pub border_strong: Color32,
     pub text_primary: Color32,
     pub text_muted: Color32,
     pub accent: Color32,
+    pub accent_text: Color32,
     pub accent_bg: Color32,
+    pub accent_border: Color32,
     pub danger: Color32,
     pub warn: Color32,
+    pub warn_bg: Color32,
+    pub turbo: Color32,
+    pub turbo_bg: Color32,
 }
 
 impl AppPalette {
     pub fn for_mode(dark: bool) -> Self {
         if dark {
+            let bg_window = Color32::from_rgb(0x12, 0x12, 0x12);
+            let text_primary = Color32::from_rgb(0xF2, 0xF4, 0xF7);
             Self {
                 dark: true,
-                bg_window: Color32::from_rgb(0x14, 0x16, 0x19),
-                bg_sidebar: Color32::from_rgb(0x10, 0x12, 0x15),
-                bg_card: Color32::from_rgb(0x1C, 0x20, 0x25),
-                bg_card_hover: Color32::from_rgb(0x23, 0x28, 0x2F),
-                bg_input: Color32::from_rgb(0x12, 0x15, 0x19),
-                border: Color32::from_rgb(0x2C, 0x32, 0x3A),
-                text_primary: Color32::from_rgb(0xEC, 0xF0, 0xF4),
-                text_muted: Color32::from_rgb(0x96, 0xA0, 0xAC),
+                bg_window,
+                bg_sidebar: Color32::from_rgb(0x17, 0x17, 0x17),
+                bg_card: Color32::from_rgb(0x1B, 0x1B, 0x1B),
+                bg_card_hover: Color32::from_rgb(0x23, 0x23, 0x23),
+                bg_input: Color32::from_rgb(0x25, 0x25, 0x25),
+                border: Color32::from_rgb(0x2E, 0x2E, 0x2E),
+                border_strong: Color32::from_rgb(0x44, 0x44, 0x44),
+                text_primary,
+                text_muted: Color32::from_rgb(0x9E, 0xA4, 0xAE),
                 accent: RAZER_GREEN,
-                accent_bg: Color32::from_rgba_unmultiplied(0x44, 0xD6, 0x2C, 28),
+                accent_text: mix_rgb(text_primary, RAZER_GREEN, 0.72),
+                accent_bg: mix_rgb(bg_window, RAZER_GREEN, 0.16),
+                accent_border: mix_rgb(bg_window, RAZER_GREEN, 0.42),
                 danger: DANGER_RED,
                 warn: AMBER_WARN,
+                warn_bg: mix_rgb(bg_window, AMBER_WARN, 0.16),
+                turbo: TURBO_BLUE,
+                turbo_bg: mix_rgb(bg_window, TURBO_BLUE, 0.16),
             }
         } else {
+            let bg_window = Color32::from_rgb(0xF5, 0xF7, 0xFA);
+            let text_primary = Color32::from_rgb(0x14, 0x18, 0x1F);
             Self {
                 dark: false,
-                bg_window: Color32::from_rgb(0xF5, 0xF7, 0xFA),
-                bg_sidebar: Color32::from_rgb(0xEB, 0xEF, 0xF4),
+                bg_window,
+                bg_sidebar: Color32::from_rgb(0xEC, 0xEF, 0xF4),
                 bg_card: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-                bg_card_hover: Color32::from_rgb(0xF8, 0xFA, 0xFC),
+                bg_card_hover: Color32::from_rgb(0xF4, 0xF6, 0xFA),
                 bg_input: Color32::from_rgb(0xFF, 0xFF, 0xFF),
                 border: Color32::from_rgb(0xD8, 0xDF, 0xE8),
-                text_primary: Color32::from_rgb(0x14, 0x18, 0x1F),
+                border_strong: Color32::from_rgb(0xB4, 0xBF, 0xCC),
+                text_primary,
                 text_muted: Color32::from_rgb(0x5A, 0x65, 0x74),
                 accent: RAZER_GREEN_DARK,
-                accent_bg: Color32::from_rgba_unmultiplied(0x2E, 0xA8, 0x1B, 28),
+                accent_text: Color32::from_rgb(0x1F, 0x7A, 0x12),
+                accent_bg: mix_rgb(bg_window, RAZER_GREEN_DARK, 0.14),
+                accent_border: mix_rgb(bg_window, RAZER_GREEN_DARK, 0.40),
                 danger: Color32::from_rgb(0xC8, 0x30, 0x30),
-                warn: Color32::from_rgb(0xC4, 0x7A, 0x10),
+                warn: Color32::from_rgb(0xB8, 0x6E, 0x0C),
+                warn_bg: mix_rgb(bg_window, AMBER_WARN, 0.16),
+                turbo: Color32::from_rgb(0x18, 0x78, 0xC8),
+                turbo_bg: mix_rgb(bg_window, TURBO_BLUE, 0.16),
             }
         }
     }
@@ -179,13 +213,13 @@ pub fn configure_egui_context(ctx: &egui::Context, dark: bool) -> AppPalette {
     visuals.widgets.noninteractive.bg_fill = palette.bg_card;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, palette.border);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
-    visuals.widgets.inactive.bg_fill = palette.bg_card;
-    visuals.widgets.inactive.weak_bg_fill = palette.bg_card;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, palette.border);
+    visuals.widgets.inactive.bg_fill = palette.bg_input;
+    visuals.widgets.inactive.weak_bg_fill = palette.bg_input;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, palette.border_strong);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(7);
     visuals.widgets.hovered.bg_fill = palette.bg_card_hover;
     visuals.widgets.hovered.weak_bg_fill = palette.bg_card_hover;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, palette.accent);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, palette.accent_border);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(7);
     visuals.widgets.active.bg_fill = palette.accent_bg;
     visuals.widgets.active.bg_stroke = Stroke::new(1.2_f32, palette.accent);
@@ -197,7 +231,9 @@ pub fn configure_egui_context(ctx: &egui::Context, dark: bool) -> AppPalette {
         ..Default::default()
     };
     style.spacing.item_spacing = egui::vec2(10.0, 8.0);
-    style.spacing.button_padding = egui::vec2(12.0, 6.0);
+    style.spacing.button_padding = egui::vec2(12.0, 7.0);
+    style.spacing.interact_size.y = 32.0;
+    style.spacing.combo_height = 240.0;
     style.spacing.scroll.bar_width = 7.0;
     ctx.set_style(style);
 

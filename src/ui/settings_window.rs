@@ -29,7 +29,7 @@ use crate::platform::dialogs::{
     browse_executable_dialog, browse_folder_dialog, open_in_explorer, open_in_notepad,
 };
 use crate::tray::icons::polling_rate_color_rgb;
-use crate::ui::theme::AppPalette;
+use crate::ui::theme::{mix_rgb, AppPalette};
 use crate::ui::win32_host::{EguiWindowContent, WindowControl};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -567,27 +567,26 @@ impl SettingsWindowContent {
 
     fn render_sidebar(&mut self, ui: &mut egui::Ui, palette: &AppPalette) {
         ui.vertical(|ui| {
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             // Brand mark + Title
             ui.horizontal(|ui| {
-                Frame::new()
-                    .fill(palette.accent)
-                    .corner_radius(CornerRadius::same(7))
-                    .inner_margin(Margin::symmetric(8, 4))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new("4K")
-                                .strong()
-                                .size(13.0)
-                                .color(Color32::from_rgb(0x0B, 0x12, 0x0B)),
-                        );
-                    });
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let (mark_rect, _) =
+                    ui.allocate_exact_size(Vec2::splat(32.0), egui::Sense::hover());
+                ui.painter().rect_filled(mark_rect, 8.0, palette.accent);
+                ui.painter().text(
+                    mark_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "4K",
+                    egui::FontId::proportional(13.0),
+                    Color32::from_rgb(0x06, 0x10, 0x06),
+                );
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     ui.label(
                         RichText::new("Auto Polling Rate")
                             .strong()
-                            .size(14.0)
+                            .size(13.5)
                             .color(palette.text_primary),
                     );
                     ui.label(
@@ -606,71 +605,97 @@ impl SettingsWindowContent {
             let card_resp = Frame::new()
                 .fill(palette.bg_card)
                 .stroke(Stroke::new(1.0_f32, palette.border))
-                .corner_radius(CornerRadius::same(8))
+                .corner_radius(CornerRadius::same(9))
                 .inner_margin(Margin::same(10))
                 .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new(&mouse_text)
-                            .size(12.0)
-                            .color(palette.text_primary),
-                    );
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui.label(
+                            RichText::new(&mouse_text)
+                                .size(11.5)
+                                .color(palette.text_primary),
+                        );
 
-                    if let Some(rate) = self.runtime.current_rate {
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            let (r, g, b) =
-                                polling_rate_color_rgb(rate).unwrap_or((0x44, 0xD6, 0x2C));
-                            let rate_col = Color32::from_rgb(r, g, b);
-                            Frame::new()
-                                .fill(Color32::from_rgba_unmultiplied(r, g, b, 30))
-                                .stroke(Stroke::new(1.0_f32, rate_col))
-                                .corner_radius(CornerRadius::same(5))
-                                .inner_margin(Margin::symmetric(6, 2))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(format!("{rate} Hz"))
-                                            .strong()
-                                            .size(11.5)
-                                            .color(rate_col),
-                                    );
-                                });
-                            if self.runtime.queries_paused {
-                                ui.label(
-                                    RichText::new("Idle")
-                                        .size(11.0)
-                                        .color(palette.text_muted),
+                        if let Some(rate) = self.runtime.current_rate {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let (r, g, b) =
+                                    polling_rate_color_rgb(rate).unwrap_or((0x44, 0xD6, 0x2C));
+                                let rate_col = Color32::from_rgb(r, g, b);
+                                let pill_fill = mix_rgb(palette.bg_card, rate_col, 0.20);
+                                let pill_border = mix_rgb(palette.bg_card, rate_col, 0.55);
+                                let pill_text = if palette.dark {
+                                    mix_rgb(palette.text_primary, rate_col, 0.45)
+                                } else {
+                                    mix_rgb(palette.text_primary, rate_col, 0.65)
+                                };
+                                pill_badge(
+                                    ui,
+                                    &format!("{rate} Hz"),
+                                    pill_text,
+                                    pill_fill,
+                                    Some(pill_border),
                                 );
-                            }
-                        });
-                    }
+                                if self.runtime.queries_paused {
+                                    ui.label(
+                                        RichText::new("Idle")
+                                            .size(11.0)
+                                            .color(palette.text_muted),
+                                    );
+                                }
+                            });
+                        }
 
-                    if self.runtime.battery_percent.is_some() || self.runtime.charging == Some(true) {
-                        ui.add_space(6.0);
-                        let pct_opt = self.runtime.battery_percent;
-                        let charging = self.runtime.charging == Some(true);
-                        let low = !charging && pct_opt.map(|p| p <= 20).unwrap_or(false);
-                        let bar_col = if low { palette.danger } else { palette.accent };
-                        ui.horizontal(|ui| {
-                            let bar_w = 80.0;
-                            let (rect, _) =
-                                ui.allocate_exact_size(Vec2::new(bar_w, 8.0), egui::Sense::hover());
-                            ui.painter().rect_filled(rect, 4.0, palette.bg_input);
-                            if let Some(pct) = pct_opt {
-                                let fill_w = (bar_w * (f32::from(pct) / 100.0)).clamp(2.0, bar_w);
-                                let fill_rect =
-                                    egui::Rect::from_min_size(rect.min, Vec2::new(fill_w, 8.0));
-                                ui.painter().rect_filled(fill_rect, 4.0, bar_col);
-                            }
-                            let label = match (pct_opt, charging) {
-                                (Some(p), true) => format!("{p}% ⚡"),
-                                (Some(p), false) => format!("{p}%"),
-                                (None, true) => "Charging".to_string(),
-                                (None, false) => String::new(),
-                            };
-                            ui.label(RichText::new(label).size(11.0).color(palette.text_muted));
-                        });
-                    }
+                        if self.runtime.battery_percent.is_some()
+                            || self.runtime.charging == Some(true)
+                        {
+                            let pct_opt = self.runtime.battery_percent;
+                            let charging = self.runtime.charging == Some(true);
+                            let low = !charging && pct_opt.map(|p| p <= 20).unwrap_or(false);
+                            let bar_col = if low { palette.danger } else { palette.accent };
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if let Some(pct) = pct_opt {
+                                    let bar_w = 88.0;
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(bar_w, 7.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(rect, 3.5, palette.bg_input);
+                                    let fill_w =
+                                        (bar_w * (f32::from(pct) / 100.0)).clamp(2.0, bar_w);
+                                    let fill_rect = egui::Rect::from_min_size(
+                                        rect.min,
+                                        Vec2::new(fill_w, 7.0),
+                                    );
+                                    ui.painter().rect_filled(fill_rect, 3.5, bar_col);
+                                    let label = if charging {
+                                        format!("{pct}% · Charging")
+                                    } else {
+                                        format!("{pct}%")
+                                    };
+                                    ui.label(
+                                        RichText::new(label)
+                                            .size(11.0)
+                                            .color(palette.text_muted),
+                                    );
+                                } else if charging {
+                                    let (dot_r, _) = ui.allocate_exact_size(
+                                        Vec2::splat(7.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter()
+                                        .circle_filled(dot_r.center(), 3.2, palette.accent);
+                                    ui.label(
+                                        RichText::new("Charging")
+                                            .size(11.0)
+                                            .color(palette.text_muted),
+                                    );
+                                }
+                            });
+                        }
+                    });
                 })
                 .response;
 
@@ -680,48 +705,81 @@ impl SettingsWindowContent {
 
             ui.add_space(14.0);
 
-            // Navigation Tabs
+            // Navigation Tabs with crisp vector icons
             let visible_games = self.games.iter().filter(|g| !g.hidden).count();
             let lib_count = self.libraries.len();
-            let nav_items = [
-                (SettingsPage::General, "General".to_string()),
-                (SettingsPage::Games, format!("Games  ({visible_games})")),
-                (
-                    SettingsPage::Libraries,
-                    format!("Game Libraries  ({lib_count})"),
-                ),
-                (SettingsPage::Diagnostics, "Diagnostics".to_string()),
+            let nav_items: [(SettingsPage, &str, Option<usize>); 4] = [
+                (SettingsPage::General, "General", None),
+                (SettingsPage::Games, "Games", Some(visible_games)),
+                (SettingsPage::Libraries, "Game Libraries", Some(lib_count)),
+                (SettingsPage::Diagnostics, "Diagnostics", None),
             ];
 
-            for (page, label) in nav_items {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            for (page, label, count_opt) in nav_items {
                 let selected = self.page == page;
-                let fill = if selected {
+                let avail_w = ui.available_width();
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(avail_w, 36.0), egui::Sense::click());
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let bg = if selected {
                     palette.accent_bg
+                } else if resp.hovered() {
+                    palette.bg_card_hover
                 } else {
                     Color32::TRANSPARENT
                 };
-                let stroke = if selected {
-                    Stroke::new(1.0_f32, palette.accent)
-                } else {
-                    Stroke::NONE
-                };
-                let text_col = if selected {
-                    palette.text_primary
+                if bg != Color32::TRANSPARENT {
+                    ui.painter().rect_filled(rect, 8.0, bg);
+                }
+                let icon_col = if selected {
+                    palette.accent
                 } else {
                     palette.text_muted
                 };
-                let btn = egui::Button::new(RichText::new(label).size(13.0).color(text_col))
-                    .fill(fill)
-                    .stroke(stroke)
-                    .corner_radius(CornerRadius::same(7))
-                    .min_size(Vec2::new(ui.available_width(), 32.0));
-                if ui.add(btn).clicked() {
+                let text_col = if selected {
+                    palette.accent_text
+                } else {
+                    palette.text_primary
+                };
+
+                let icon_rect = egui::Rect::from_center_size(
+                    egui::pos2(rect.left() + 20.0, rect.center().y),
+                    Vec2::splat(15.0),
+                );
+                draw_nav_icon(ui.painter(), icon_rect, page, icon_col);
+
+                ui.painter().text(
+                    egui::pos2(rect.left() + 36.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    label,
+                    egui::FontId::proportional(13.0),
+                    text_col,
+                );
+
+                if let Some(count) = count_opt {
+                    ui.painter().text(
+                        egui::pos2(rect.right() - 12.0, rect.center().y),
+                        egui::Align2::RIGHT_CENTER,
+                        count.to_string(),
+                        egui::FontId::proportional(11.5),
+                        if selected {
+                            palette.accent_text
+                        } else {
+                            palette.text_muted
+                        },
+                    );
+                }
+
+                if resp.clicked() {
                     self.page = page;
                 }
             }
 
             ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 ui.label(
                     RichText::new(
                         "Changes save automatically. Explicit game overrides always win over automatic library detection.",
@@ -753,7 +811,7 @@ impl SettingsWindowContent {
                 ui.label(
                     RichText::new(title)
                         .strong()
-                        .size(20.0)
+                        .size(21.0)
                         .color(palette.text_primary),
                 );
                 ui.label(RichText::new(subtitle).size(12.5).color(palette.text_muted));
@@ -771,30 +829,50 @@ impl SettingsWindowContent {
                         .color(status_col),
                 );
 
-                ui.add_space(8.0);
-                let (pill_text, pill_col) = if self.runtime.enabled {
-                    ("Detection Active", palette.accent)
+                ui.add_space(10.0);
+                let (pill_text, dot_col, text_col, bg_col, border_col) = if self.runtime.enabled {
+                    (
+                        "Detection Active",
+                        palette.accent,
+                        palette.accent_text,
+                        palette.accent_bg,
+                        palette.accent_border,
+                    )
                 } else {
-                    ("Detection Paused", palette.warn)
+                    (
+                        "Detection Paused",
+                        palette.warn,
+                        palette.warn,
+                        palette.warn_bg,
+                        mix_rgb(palette.bg_window, palette.warn, 0.42),
+                    )
                 };
-                Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(
-                        pill_col.r(),
-                        pill_col.g(),
-                        pill_col.b(),
-                        28,
-                    ))
-                    .stroke(Stroke::new(1.0_f32, pill_col))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::symmetric(9, 3))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(pill_text).size(11.5).color(pill_col));
-                    });
+                let galley = ui.painter().layout_no_wrap(
+                    pill_text.to_string(),
+                    egui::FontId::proportional(11.5),
+                    text_col,
+                );
+                let pill_size = Vec2::new(galley.size().x + 30.0, 24.0);
+                let (pill_rect, _) = ui.allocate_exact_size(pill_size, egui::Sense::hover());
+                ui.painter().rect_filled(pill_rect, 12.0, bg_col);
+                ui.painter().rect_stroke(
+                    pill_rect,
+                    12.0,
+                    Stroke::new(1.0_f32, border_col),
+                    egui::StrokeKind::Inside,
+                );
+                let dot_center = egui::pos2(pill_rect.left() + 12.0, pill_rect.center().y);
+                ui.painter().circle_filled(dot_center, 3.2, dot_col);
+                let text_pos = egui::pos2(
+                    pill_rect.left() + 21.0,
+                    pill_rect.center().y - galley.size().y * 0.5,
+                );
+                ui.painter().galley(text_pos, galley, text_col);
             });
         });
-        ui.add_space(6.0);
-        ui.separator();
         ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(10.0);
     }
 
     fn render_general_page(&mut self, ui: &mut egui::Ui, palette: &AppPalette) {
@@ -805,228 +883,307 @@ impl SettingsWindowContent {
             Frame::new()
                 .fill(palette.bg_card)
                 .stroke(Stroke::new(1.0_f32, palette.border))
-                .corner_radius(CornerRadius::same(9))
-                .inner_margin(Margin::same(14))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(16))
         };
 
         ScrollArea::vertical().show(ui, |ui| {
-            let half_w = ((ui.available_width() - 12.0) / 2.0).max(260.0);
+            let content_w = (ui.available_width() - 10.0).max(540.0);
+            let gap = 12.0;
+            let col_w = ((content_w - gap) / 2.0).floor();
+            let inner_col_w = (col_w - 32.0).max(180.0);
+            let full_inner_w = (content_w - 32.0).max(360.0);
 
+            // Section header
+            ui.label(
+                RichText::new("Behavior")
+                    .strong()
+                    .size(15.0)
+                    .color(palette.text_primary),
+            );
+            ui.label(
+                RichText::new("Defaults used when a game does not have its own override.")
+                    .size(12.0)
+                    .color(palette.text_muted),
+            );
+            ui.add_space(8.0);
+
+            // Row 1: Inactive polling rate | Default game polling rate
             ui.horizontal_top(|ui| {
-                // Inactive polling rate
-                card_frame().show(ui, |ui| {
-                    ui.set_width(half_w - 28.0);
-                    ui.label(
-                        RichText::new("Inactive polling rate")
-                            .strong()
-                            .size(13.5)
-                            .color(palette.text_primary),
-                    );
-                    ui.label(
-                        RichText::new("Used on desktop or whenever no game matches.")
-                            .size(12.0)
-                            .color(palette.text_muted),
-                    );
-                    ui.add_space(6.0);
-                    egui::ComboBox::from_id_salt("inactive_rate")
-                        .selected_text(format!("{} Hz", self.settings.inactive_polling_rate))
-                        .show_ui(ui, |ui| {
-                            for rate in VALID_INACTIVE_POLLING_RATES {
-                                if ui
-                                    .selectable_value(
-                                        &mut self.settings.inactive_polling_rate,
-                                        rate,
-                                        format!("{rate} Hz"),
+                ui.spacing_mut().item_spacing.x = gap;
+
+                ui.allocate_ui_with_layout(
+                    Vec2::new(col_w, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        card_frame().show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(inner_col_w);
+                                ui.set_min_height(92.0);
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                ui.label(
+                                    RichText::new("Inactive polling rate")
+                                        .strong()
+                                        .size(13.5)
+                                        .color(palette.text_primary),
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        "Used when no configured or automatically detected game is active.",
                                     )
-                                    .changed()
+                                    .size(12.0)
+                                    .color(palette.text_muted),
+                                );
+                                ui.add_space(4.0);
+                                egui::ComboBox::from_id_salt("inactive_rate")
+                                    .width(inner_col_w)
+                                    .selected_text(format!(
+                                        "{} Hz",
+                                        self.settings.inactive_polling_rate
+                                    ))
+                                    .show_ui(ui, |ui| {
+                                        for rate in VALID_INACTIVE_POLLING_RATES {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut self.settings.inactive_polling_rate,
+                                                    rate,
+                                                    format!("{rate} Hz"),
+                                                )
+                                                .changed()
+                                            {
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                            });
+                        });
+                    },
+                );
+
+                ui.allocate_ui_with_layout(
+                    Vec2::new(col_w, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        card_frame().show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(inner_col_w);
+                                ui.set_min_height(92.0);
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                ui.label(
+                                    RichText::new("Default game polling rate")
+                                        .strong()
+                                        .size(13.5)
+                                        .color(palette.text_primary),
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        "Automatically detected games inherit this unless customized.",
+                                    )
+                                    .size(12.0)
+                                    .color(palette.text_muted),
+                                );
+                                ui.add_space(4.0);
+                                egui::ComboBox::from_id_salt("default_game_rate")
+                                    .width(inner_col_w)
+                                    .selected_text(format!(
+                                        "{} Hz",
+                                        self.settings.default_game_polling_rate
+                                    ))
+                                    .show_ui(ui, |ui| {
+                                        for rate in VALID_POLLING_RATES {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut self.settings.default_game_polling_rate,
+                                                    rate,
+                                                    format!("{rate} Hz"),
+                                                )
+                                                .changed()
+                                            {
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                            });
+                        });
+                    },
+                );
+            });
+
+            ui.add_space(12.0);
+
+            // Row 2: Default detection mode | Startup
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+
+                ui.allocate_ui_with_layout(
+                    Vec2::new(col_w, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        card_frame().show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(inner_col_w);
+                                ui.set_min_height(98.0);
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                ui.label(
+                                    RichText::new("Default detection mode")
+                                        .strong()
+                                        .size(13.5)
+                                        .color(palette.text_primary),
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        "Individual games can override this when foreground detection is blocked by elevation.",
+                                    )
+                                    .size(12.0)
+                                    .color(palette.text_muted),
+                                );
+                                ui.add_space(4.0);
+                                let label = match self.settings.detection_mode {
+                                    DetectionMode::Foreground => "Foreground window",
+                                    DetectionMode::Running => "Running process",
+                                };
+                                egui::ComboBox::from_id_salt("detection_mode")
+                                    .width(inner_col_w)
+                                    .selected_text(label)
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.settings.detection_mode,
+                                                DetectionMode::Foreground,
+                                                "Foreground window",
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.settings.detection_mode,
+                                                DetectionMode::Running,
+                                                "Running process",
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                    });
+                            });
+                        });
+                    },
+                );
+
+                ui.allocate_ui_with_layout(
+                    Vec2::new(col_w, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        card_frame().show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(inner_col_w);
+                                ui.set_min_height(98.0);
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                ui.label(
+                                    RichText::new("Startup")
+                                        .strong()
+                                        .size(13.5)
+                                        .color(palette.text_primary),
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        "Launch the polling-rate switcher automatically with Windows.",
+                                    )
+                                    .size(12.0)
+                                    .color(palette.text_muted),
+                                );
+                                ui.add_space(8.0);
+                                if razer_checkbox(
+                                    ui,
+                                    palette,
+                                    &mut self.settings.autostart,
+                                    "Start with Windows",
+                                )
+                                .changed()
                                 {
                                     changed = true;
                                 }
-                            }
+                            });
                         });
-                });
-
-                ui.add_space(8.0);
-
-                // Default game polling rate
-                card_frame().show(ui, |ui| {
-                    ui.set_width(half_w - 28.0);
-                    ui.label(
-                        RichText::new("Default game polling rate")
-                            .strong()
-                            .size(13.5)
-                            .color(palette.text_primary),
-                    );
-                    ui.label(
-                        RichText::new("Applied to auto-detected games and newly picked apps.")
-                            .size(12.0)
-                            .color(palette.text_muted),
-                    );
-                    ui.add_space(6.0);
-                    egui::ComboBox::from_id_salt("default_game_rate")
-                        .selected_text(format!("{} Hz", self.settings.default_game_polling_rate))
-                        .show_ui(ui, |ui| {
-                            for rate in VALID_POLLING_RATES {
-                                if ui
-                                    .selectable_value(
-                                        &mut self.settings.default_game_polling_rate,
-                                        rate,
-                                        format!("{rate} Hz"),
-                                    )
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                            }
-                        });
-                });
+                    },
+                );
             });
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
 
-            ui.horizontal_top(|ui| {
-                // Detection mode
-                card_frame().show(ui, |ui| {
-                    ui.set_width(half_w - 28.0);
-                    ui.label(
-                        RichText::new("Detection mode")
-                            .strong()
-                            .size(13.5)
-                            .color(palette.text_primary),
-                    );
-                    ui.label(
-                        RichText::new(
-                            "Foreground window switches instantly on focus change; running process holds rate while open.",
-                        )
-                        .size(12.0)
-                        .color(palette.text_muted),
-                    );
-                    ui.add_space(6.0);
-                    let label = match self.settings.detection_mode {
-                        DetectionMode::Foreground => "Foreground window",
-                        DetectionMode::Running => "Running process",
-                    };
-                    egui::ComboBox::from_id_salt("detection_mode")
-                        .selected_text(label)
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_value(
-                                    &mut self.settings.detection_mode,
-                                    DetectionMode::Foreground,
-                                    "Foreground window",
-                                )
-                                .changed()
-                            {
-                                changed = true;
-                            }
-                            if ui
-                                .selectable_value(
-                                    &mut self.settings.detection_mode,
-                                    DetectionMode::Running,
-                                    "Running process",
-                                )
-                                .changed()
-                            {
-                                changed = true;
-                            }
-                        });
-                });
-
-                ui.add_space(8.0);
-
-                // Autostart
-                card_frame().show(ui, |ui| {
-                    ui.set_width(half_w - 28.0);
-                    ui.label(
-                        RichText::new("Startup")
-                            .strong()
-                            .size(13.5)
-                            .color(palette.text_primary),
-                    );
-                    ui.label(
-                        RichText::new(
-                            "Updates both Windows Run registry and Startup Apps approved state.",
-                        )
-                        .size(12.0)
-                        .color(palette.text_muted),
-                    );
-                    ui.add_space(8.0);
-                    if ui
-                        .checkbox(&mut self.settings.autostart, "Start with Windows")
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                });
-            });
-
-            ui.add_space(10.0);
-
-            // Updates card
+            // Row 3: Updates card (full width with right-aligned Check now button)
             card_frame().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(full_inner_w);
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("Updates")
                                 .strong()
                                 .size(13.5)
                                 .color(palette.text_primary),
                         );
-                        ui.label(
-                            RichText::new(
-                                "Check GitHub once a day for a newer app build. Manual checks remain available here and in the tray menu.",
-                            )
-                            .size(12.0)
-                            .color(palette.text_muted),
-                        );
-                        ui.add_space(6.0);
-                        if ui
-                            .checkbox(
-                                &mut self.settings.automatic_update_checks,
-                                "Automatically check for updates",
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Check for Updates").clicked() {
+                                (self.on_action)(SettingsUiAction::CheckForUpdates);
+                            }
+                        });
                     });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Check now").clicked() {
-                            (self.on_action)(SettingsUiAction::CheckForUpdates);
-                        }
-                    });
+                    ui.label(
+                        RichText::new(
+                            "Check GitHub once a day for a newer app build. Manual checks remain available here and in the tray menu.",
+                        )
+                        .size(12.0)
+                        .color(palette.text_muted),
+                    );
+                    ui.add_space(4.0);
+                    if razer_checkbox(
+                        ui,
+                        palette,
+                        &mut self.settings.automatic_update_checks,
+                        "Automatically check for updates",
+                    )
+                    .changed()
+                    {
+                        changed = true;
+                    }
                 });
             });
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
 
-            // Automatic game library discovery card
+            // Row 4: Automatic game detection card
             card_frame().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new("Game Library Discovery")
-                        .strong()
-                        .size(13.5)
-                        .color(palette.text_primary),
-                );
-                ui.label(
-                    RichText::new(
-                        "Automatically detect Steam, Xbox, Epic, EA, GOG, Ubisoft, Riot, Rockstar, Amazon Games, Heroic, itch.io, and HoYoPlay. Custom folders are always honored.",
-                    )
-                    .size(12.0)
-                    .color(palette.text_muted),
-                );
-                ui.add_space(6.0);
-                if ui
-                    .checkbox(
+                ui.vertical(|ui| {
+                    ui.set_width(full_inner_w);
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.label(
+                        RichText::new("Automatic game detection")
+                            .strong()
+                            .size(13.5)
+                            .color(palette.text_primary),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Discover common Steam, Xbox, Epic, EA, GOG, Ubisoft, Riot, Rockstar, Amazon Games, itch.io, Heroic, and HoYoPlay library locations. Custom folders are always honored.",
+                        )
+                        .size(12.0)
+                        .color(palette.text_muted),
+                    );
+                    ui.add_space(4.0);
+                    if razer_checkbox(
+                        ui,
+                        palette,
                         &mut self.settings.auto_detect_games,
                         "Automatically detect game libraries",
                     )
                     .changed()
-                {
-                    changed_auto_detect = true;
-                }
+                    {
+                        changed_auto_detect = true;
+                    }
+                });
             });
         });
 
@@ -1044,79 +1201,102 @@ impl SettingsWindowContent {
         palette: &AppPalette,
         hwnd: isize,
     ) {
-        // Toolbar: Search + Segmented Filters + Add Game
+        ui.label(
+            RichText::new("Click a game to customize its polling rate or detection mode.")
+                .size(12.0)
+                .color(palette.text_muted),
+        );
+        ui.add_space(6.0);
+
+        let all_count = self.games.iter().filter(|g| !g.hidden).count();
+        let custom_count = self
+            .games
+            .iter()
+            .filter(|g| !g.hidden && g.customized)
+            .count();
+        let auto_count = self
+            .games
+            .iter()
+            .filter(|g| !g.hidden && g.kind == GameCardKind::Auto)
+            .count();
+        let hidden_count = self.games.iter().filter(|g| g.hidden).count();
+
+        // Toolbar: Expanding Search + Segmented Filter Pill Group + Add Game Button
+        let toolbar_w = ui.available_width();
+        let search_w = (toolbar_w - 495.0).clamp(180.0, 380.0);
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
             let search = egui::TextEdit::singleline(&mut self.search_query)
-                .hint_text("Search games, executables, or launchers…")
-                .desired_width(250.0);
-            ui.add(search);
+                .hint_text("Search games or executables…")
+                .desired_width(search_w);
+            ui.add_sized(Vec2::new(search_w, 32.0), search);
             if !self.search_query.is_empty() && ui.button("✕").clicked() {
                 self.search_query.clear();
             }
 
-            ui.add_space(8.0);
-            let all_count = self.games.iter().filter(|g| !g.hidden).count();
-            let custom_count = self
-                .games
-                .iter()
-                .filter(|g| !g.hidden && g.customized)
-                .count();
-            let auto_count = self
-                .games
-                .iter()
-                .filter(|g| !g.hidden && g.kind == GameCardKind::Auto)
-                .count();
-            let hidden_count = self.games.iter().filter(|g| g.hidden).count();
-
-            let filters = [
-                (GamesFilter::All, format!("All ({all_count})")),
-                (
-                    GamesFilter::Customized,
-                    format!("Customized ({custom_count})"),
-                ),
-                (GamesFilter::Auto, format!("Auto ({auto_count})")),
-                (GamesFilter::Hidden, format!("Hidden ({hidden_count})")),
-            ];
-            for (flt, lbl) in filters {
-                let active = self.filter == flt;
-                let btn = egui::Button::new(RichText::new(lbl).size(12.0).color(if active {
-                    palette.text_primary
-                } else {
-                    palette.text_muted
-                }))
-                .fill(if active {
-                    palette.accent_bg
-                } else {
-                    palette.bg_card
-                })
-                .stroke(Stroke::new(
-                    1.0_f32,
-                    if active {
-                        palette.accent
-                    } else {
-                        palette.border
-                    },
-                ));
-                if ui.add(btn).clicked() {
-                    self.filter = flt;
-                }
-            }
+            // Segmented filter control matching Electron's clean unified container
+            Frame::new()
+                .fill(palette.bg_card)
+                .stroke(Stroke::new(1.0_f32, palette.border))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(3))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        let filters = [
+                            (GamesFilter::All, format!("All ({all_count})")),
+                            (
+                                GamesFilter::Customized,
+                                format!("Customized ({custom_count})"),
+                            ),
+                            (GamesFilter::Auto, format!("Auto ({auto_count})")),
+                            (GamesFilter::Hidden, format!("Hidden ({hidden_count})")),
+                        ];
+                        for (flt, lbl) in filters {
+                            let active = self.filter == flt;
+                            let btn =
+                                egui::Button::new(RichText::new(lbl).size(12.0).color(if active {
+                                    palette.text_primary
+                                } else {
+                                    palette.text_muted
+                                }))
+                                .fill(if active {
+                                    palette.bg_input
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .stroke(if active {
+                                    Stroke::new(1.0_f32, palette.border_strong)
+                                } else {
+                                    Stroke::NONE
+                                })
+                                .corner_radius(CornerRadius::same(6))
+                                .min_size(Vec2::new(0.0, 26.0));
+                            if ui.add(btn).clicked() {
+                                self.filter = flt;
+                            }
+                        }
+                    });
+                });
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let add_btn = egui::Button::new(
                     RichText::new("+ Add Game")
                         .strong()
                         .size(12.5)
-                        .color(Color32::from_rgb(0x0B, 0x12, 0x0B)),
+                        .color(Color32::from_rgb(0x06, 0x12, 0x06)),
                 )
-                .fill(palette.accent);
+                .fill(palette.accent)
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(7))
+                .min_size(Vec2::new(104.0, 32.0));
                 if ui.add(add_btn).clicked() {
                     self.handle_add_game(hwnd);
                 }
             });
         });
 
-        ui.add_space(10.0);
+        ui.add_space(12.0);
 
         let query = self.search_query.trim().to_ascii_lowercase();
         let filtered_indices: Vec<usize> = self
@@ -1168,10 +1348,12 @@ impl SettingsWindowContent {
         }
 
         let mut clicked_index: Option<usize> = None;
-        let avail_w = ui.available_width();
-        let cols = ((avail_w / 265.0).floor() as usize).clamp(1, 4);
         let spacing = 10.0;
-        let card_w = ((avail_w - spacing * (cols as f32 - 1.0) - 12.0) / cols as f32).max(200.0);
+        // Reserve 12px for scrollbar gutter so right-hand column never clips
+        let grid_w = (ui.available_width() - 12.0).max(420.0);
+        let cols = ((grid_w + spacing) / 205.0).floor().clamp(2.0, 4.0) as usize;
+        let card_w = ((grid_w - spacing * (cols as f32 - 1.0)) / cols as f32).floor();
+        let inner_w = (card_w - 24.0).max(140.0);
 
         // Pre-compute activities and upload icon textures
         let activities: Vec<GameActivityState> = filtered_indices
@@ -1199,196 +1381,311 @@ impl SettingsWindowContent {
                         let activity = activities[flat_pos];
                         let tex = textures[flat_pos].as_ref();
 
-                        let border_col = match activity {
-                            GameActivityState::Active => palette.accent,
-                            GameActivityState::Ambiguous => palette.warn,
-                            GameActivityState::Inactive => palette.border,
-                        };
-                        let stroke_w = if activity == GameActivityState::Inactive {
-                            1.0_f32
-                        } else {
-                            1.6_f32
-                        };
+                        // Strict vertical fixed-width cell so cards NEVER lay out horizontally!
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(card_w, 0.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                let card_id = ui.make_persistent_id(("game_card", &card.id));
+                                let is_hovered = ui
+                                    .ctx()
+                                    .read_response(card_id)
+                                    .map(|r| r.hovered())
+                                    .unwrap_or(false);
 
-                        let resp = Frame::new()
-                            .fill(palette.bg_card)
-                            .stroke(Stroke::new(stroke_w, border_col))
-                            .corner_radius(CornerRadius::same(9))
-                            .inner_margin(Margin::same(11))
-                            .show(ui, |ui| {
-                                ui.set_width(card_w - 22.0);
-                                ui.set_min_height(108.0);
+                                let fill_col = if is_hovered {
+                                    palette.bg_card_hover
+                                } else {
+                                    palette.bg_card
+                                };
+                                let border_col = match activity {
+                                    GameActivityState::Active => palette.accent,
+                                    GameActivityState::Ambiguous => palette.warn,
+                                    GameActivityState::Inactive => {
+                                        if is_hovered {
+                                            palette.border_strong
+                                        } else {
+                                            palette.border
+                                        }
+                                    }
+                                };
+                                let stroke_w = if activity == GameActivityState::Inactive {
+                                    1.0_f32
+                                } else {
+                                    1.5_f32
+                                };
 
-                                // Header row: Icon + Name + exe
-                                ui.horizontal(|ui| {
-                                    if let Some(handle) = tex {
-                                        ui.add(
-                                            egui::Image::new((handle.id(), Vec2::splat(30.0)))
-                                                .corner_radius(CornerRadius::same(6)),
-                                        );
-                                    } else {
-                                        let initial = card
-                                            .name
-                                            .chars()
-                                            .next()
-                                            .unwrap_or('G')
-                                            .to_ascii_uppercase()
-                                            .to_string();
-                                        Frame::new()
-                                            .fill(palette.bg_input)
-                                            .stroke(Stroke::new(1.0_f32, palette.border))
-                                            .corner_radius(CornerRadius::same(6))
-                                            .show(ui, |ui| {
+                                let frame_resp = Frame::new()
+                                    .fill(fill_col)
+                                    .stroke(Stroke::new(stroke_w, border_col))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(Margin::same(12))
+                                    .show(ui, |ui| {
+                                        ui.vertical(|ui| {
+                                            ui.set_width(inner_w);
+                                            ui.set_max_width(inner_w);
+                                            ui.set_min_height(136.0);
+                                            ui.spacing_mut().item_spacing.y = 6.0;
+
+                                            // Header row: 34x34 Icon + bounded vertical Name & exe
+                                            ui.horizontal_top(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 10.0;
+                                                if let Some(handle) = tex {
+                                                    ui.add(
+                                                        egui::Image::new((
+                                                            handle.id(),
+                                                            Vec2::splat(34.0),
+                                                        ))
+                                                        .corner_radius(CornerRadius::same(7)),
+                                                    );
+                                                } else {
+                                                    let initial = card
+                                                        .name
+                                                        .chars()
+                                                        .next()
+                                                        .unwrap_or('G')
+                                                        .to_ascii_uppercase()
+                                                        .to_string();
+                                                    let (ic_rect, _) = ui.allocate_exact_size(
+                                                        Vec2::splat(34.0),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    ui.painter().rect_filled(
+                                                        ic_rect,
+                                                        7.0,
+                                                        palette.bg_input,
+                                                    );
+                                                    ui.painter().rect_stroke(
+                                                        ic_rect,
+                                                        7.0,
+                                                        Stroke::new(1.0_f32, palette.border),
+                                                        egui::StrokeKind::Inside,
+                                                    );
+                                                    ui.painter().text(
+                                                        ic_rect.center(),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        initial,
+                                                        egui::FontId::proportional(15.0),
+                                                        palette.text_primary,
+                                                    );
+                                                }
+
+                                                let text_w = (inner_w - 44.0).max(80.0);
                                                 ui.allocate_ui_with_layout(
-                                                    Vec2::splat(30.0),
-                                                    Layout::centered_and_justified(
-                                                        egui::Direction::LeftToRight,
-                                                    ),
+                                                    Vec2::new(text_w, 0.0),
+                                                    Layout::top_down(Align::Min),
                                                     |ui| {
-                                                        ui.label(
-                                                            RichText::new(initial)
-                                                                .strong()
-                                                                .color(palette.accent),
+                                                        ui.set_max_width(text_w);
+                                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(&card.name)
+                                                                    .strong()
+                                                                    .size(13.0)
+                                                                    .color(palette.text_primary),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(&card.process_name)
+                                                                    .monospace()
+                                                                    .size(11.0)
+                                                                    .color(palette.text_muted),
+                                                            )
+                                                            .truncate(),
                                                         );
                                                     },
                                                 );
                                             });
-                                    }
 
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 1.0;
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&card.name)
-                                                    .strong()
-                                                    .size(13.0)
-                                                    .color(palette.text_primary),
-                                            )
-                                            .truncate(),
-                                        );
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&card.process_name)
-                                                    .monospace()
-                                                    .size(11.0)
-                                                    .color(palette.text_muted),
-                                            )
-                                            .truncate(),
-                                        );
-                                    });
-                                });
+                                            // Non-wrapping uppercase pill badges
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().interact_size.y = 16.0;
+                                                ui.spacing_mut().item_spacing =
+                                                    Vec2::new(4.0, 4.0);
+                                                let src_upper = card.source.to_ascii_uppercase();
+                                                pill_badge(
+                                                    ui,
+                                                    &src_upper,
+                                                    palette.text_muted,
+                                                    palette.bg_input,
+                                                    Some(palette.border),
+                                                );
+                                                if card.customized && !card.hidden {
+                                                    pill_badge(
+                                                        ui,
+                                                        "CUSTOMIZED",
+                                                        palette.accent_text,
+                                                        palette.accent_bg,
+                                                        Some(palette.accent_border),
+                                                    );
+                                                }
+                                                if card.hidden {
+                                                    pill_badge(
+                                                        ui,
+                                                        "IGNORED",
+                                                        palette.warn,
+                                                        palette.warn_bg,
+                                                        Some(mix_rgb(
+                                                            palette.bg_card,
+                                                            palette.warn,
+                                                            0.45,
+                                                        )),
+                                                    );
+                                                }
+                                                if card.turbo_mode {
+                                                    pill_badge(
+                                                        ui,
+                                                        "TURBO",
+                                                        palette.turbo,
+                                                        palette.turbo_bg,
+                                                        Some(mix_rgb(
+                                                            palette.bg_card,
+                                                            palette.turbo,
+                                                            0.45,
+                                                        )),
+                                                    );
+                                                }
+                                            });
 
-                                ui.add_space(6.0);
+                                            ui.add_space(2.0);
 
-                                // Badges row
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 3.0);
-                                    badge(ui, &card.source, palette.text_muted, palette.bg_input);
-                                    if card.customized && !card.hidden {
-                                        badge(ui, "Customized", palette.accent, palette.accent_bg);
-                                    }
-                                    if card.hidden {
-                                        badge(
-                                            ui,
-                                            "Ignored",
-                                            palette.warn,
-                                            Color32::from_rgba_unmultiplied(0xF0, 0xA8, 0x30, 28),
-                                        );
-                                    }
-                                    if card.turbo_mode {
-                                        badge(
-                                            ui,
-                                            "Turbo",
-                                            Color32::from_rgb(0x4E, 0xB8, 0xFF),
-                                            Color32::from_rgba_unmultiplied(0x4E, 0xB8, 0xFF, 28),
-                                        );
-                                    }
-                                });
+                                            // Compact stacked metadata footer
+                                            ui.vertical(|ui| {
+                                                ui.spacing_mut().item_spacing.y = 2.0;
+                                                let (rate_text, rate_col) = match card.polling_rate
+                                                {
+                                                    Some(r) => (
+                                                        format!("{r} Hz"),
+                                                        palette.text_primary,
+                                                    ),
+                                                    None => (
+                                                        format!(
+                                                            "Default · {} Hz",
+                                                            self.settings.default_game_polling_rate
+                                                        ),
+                                                        palette.text_muted,
+                                                    ),
+                                                };
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(rate_text)
+                                                            .size(11.5)
+                                                            .color(rate_col),
+                                                    )
+                                                    .truncate(),
+                                                );
 
-                                ui.add_space(5.0);
+                                                let mode_text = match card.detection_mode {
+                                                    RuleDetectionMode::Default => {
+                                                        match self.settings.detection_mode {
+                                                            DetectionMode::Foreground => {
+                                                                "Default · Foreground"
+                                                            }
+                                                            DetectionMode::Running => {
+                                                                "Default · Running"
+                                                            }
+                                                        }
+                                                    }
+                                                    RuleDetectionMode::Foreground => "Foreground",
+                                                    RuleDetectionMode::Running => "Running process",
+                                                };
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(mode_text)
+                                                            .size(11.5)
+                                                            .color(palette.text_muted),
+                                                    )
+                                                    .truncate(),
+                                                );
 
-                                // Rate & Detection summary
-                                let rate_text = match card.polling_rate {
-                                    Some(r) => format!("{r} Hz"),
-                                    None => format!(
-                                        "Default · {} Hz",
-                                        self.settings.default_game_polling_rate
-                                    ),
-                                };
-                                let mode_text = match card.detection_mode {
-                                    RuleDetectionMode::Default => match self.settings.detection_mode
-                                    {
-                                        DetectionMode::Foreground => "Default · Foreground",
-                                        DetectionMode::Running => "Default · Running",
-                                    },
-                                    RuleDetectionMode::Foreground => "Foreground",
-                                    RuleDetectionMode::Running => "Running process",
-                                };
-                                ui.label(
-                                    RichText::new(format!("{rate_text}  ·  {mode_text}"))
-                                        .size(11.5)
-                                        .color(palette.text_muted),
-                                );
+                                                let (dot_col, status_lbl, hover_tip) = if card
+                                                    .hidden
+                                                {
+                                                    (
+                                                        palette.text_muted,
+                                                        "Ignored".to_string(),
+                                                        None,
+                                                    )
+                                                } else {
+                                                    match activity {
+                                                        GameActivityState::Active => {
+                                                            let prefix =
+                                                                if self.runtime.detection_mode
+                                                                    == Some(DetectionMode::Running)
+                                                                {
+                                                                    "Running"
+                                                                } else {
+                                                                    "Focused"
+                                                                };
+                                                            let active_rate =
+                                                                self.runtime.target_rate;
+                                                            (
+                                                                palette.accent,
+                                                                format!(
+                                                                    "{prefix} · {active_rate} Hz"
+                                                                ),
+                                                                None,
+                                                            )
+                                                        }
+                                                        GameActivityState::Ambiguous => {
+                                                            let shared_rate =
+                                                                self.runtime.target_rate;
+                                                            (
+                                                                palette.warn,
+                                                                format!(
+                                                                    "Copy unknown · {shared_rate} Hz"
+                                                                ),
+                                                                Some("Windows did not expose the executable path, so the running installation cannot be identified. The shared polling rate still applies."),
+                                                            )
+                                                        }
+                                                        GameActivityState::Inactive => (
+                                                            palette.text_muted,
+                                                            "Not active".to_string(),
+                                                            None,
+                                                        ),
+                                                    }
+                                                };
 
-                                ui.add_space(4.0);
+                                                let live_resp = ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                                    let (dot_rect, _) = ui.allocate_exact_size(
+                                                        Vec2::splat(7.0),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    ui.painter().circle_filled(
+                                                        dot_rect.center(),
+                                                        3.2,
+                                                        dot_col,
+                                                    );
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(status_lbl)
+                                                                .size(11.5)
+                                                                .color(dot_col),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                });
+                                                if let Some(tip) = hover_tip {
+                                                    live_resp.response.on_hover_text(tip);
+                                                }
+                                            });
+                                        });
+                                    })
+                                    .response;
 
-                                // Live status row
-                                let (dot_col, status_lbl, hover_tip) = if card.hidden {
-                                    (palette.text_muted, "Ignored".to_string(), None)
-                                } else {
-                                    match activity {
-                                        GameActivityState::Active => {
-                                            let prefix = if self.runtime.detection_mode
-                                                == Some(DetectionMode::Running)
-                                            {
-                                                "Running"
-                                            } else {
-                                                "Focused"
-                                            };
-                                            let active_rate = self.runtime.target_rate;
-                                            (
-                                                palette.accent,
-                                                format!("{prefix} · {active_rate} Hz active"),
-                                                None,
-                                            )
-                                        }
-                                        GameActivityState::Ambiguous => {
-                                            let shared_rate = self.runtime.target_rate;
-                                            (
-                                                palette.warn,
-                                                format!("Copy unknown · {shared_rate} Hz shared"),
-                                                Some("Windows did not expose the executable path, so the running installation cannot be identified. The shared polling rate still applies."),
-                                            )
-                                        }
-                                        GameActivityState::Inactive => {
-                                            (palette.text_muted, "Not active".to_string(), None)
-                                        }
-                                    }
-                                };
-
-                                let live_resp = ui.horizontal(|ui| {
-                                    let (dot_rect, _) = ui.allocate_exact_size(
-                                        Vec2::splat(7.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    ui.painter().circle_filled(dot_rect.center(), 3.5, dot_col);
-                                    ui.label(
-                                        RichText::new(status_lbl).size(11.5).color(dot_col),
-                                    );
-                                });
-                                if let Some(tip) = hover_tip {
-                                    live_resp.response.on_hover_text(tip);
+                                let resp =
+                                    ui.interact(frame_resp.rect, card_id, egui::Sense::click());
+                                if resp.hovered() {
+                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                                 }
-                            })
-                            .response
-                            .interact(egui::Sense::click());
-
-                        if resp.hovered() {
-                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        if resp.clicked() {
-                            clicked_index = Some(game_idx);
-                        }
+                                if resp.clicked() {
+                                    clicked_index = Some(game_idx);
+                                }
+                            },
+                        );
                     }
                 });
                 ui.add_space(spacing);
@@ -1405,84 +1702,107 @@ impl SettingsWindowContent {
             Frame::new()
                 .fill(palette.bg_card)
                 .stroke(Stroke::new(1.0_f32, palette.border))
-                .corner_radius(CornerRadius::same(9))
-                .inner_margin(Margin::same(14))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(16))
         };
 
         ScrollArea::vertical().show(ui, |ui| {
+            let full_inner_w = (ui.available_width() - 42.0).max(360.0);
+
             // Detected Libraries
             card_frame().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Detected libraries")
-                            .strong()
-                            .size(14.0)
-                            .color(palette.text_primary),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let rescan_btn =
-                            ui.add_enabled(!self.scanning, egui::Button::new("Rescan"));
-                        if rescan_btn.clicked() {
-                            self.scanning = true;
-                            self.status_text = "Scanning libraries…".to_string();
-                            self.status_is_error = false;
-                            (self.on_action)(SettingsUiAction::RescanLibraries);
-                        }
+                ui.vertical(|ui| {
+                    ui.set_width(full_inner_w);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Detected libraries")
+                                .strong()
+                                .size(14.0)
+                                .color(palette.text_primary),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let rescan_btn =
+                                ui.add_enabled(!self.scanning, egui::Button::new("Rescan"));
+                            if rescan_btn.clicked() {
+                                self.scanning = true;
+                                self.status_text = "Scanning libraries…".to_string();
+                                self.status_is_error = false;
+                                (self.on_action)(SettingsUiAction::RescanLibraries);
+                            }
+                        });
                     });
-                });
-                ui.add_space(8.0);
-                if self.libraries.is_empty() {
-                    ui.label(
-                        RichText::new("No game libraries detected.").color(palette.text_muted),
-                    );
-                } else {
-                    for lib in &self.libraries {
-                        Frame::new()
-                            .fill(palette.bg_input)
-                            .stroke(Stroke::new(1.0_f32, palette.border))
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::symmetric(10, 7))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 1.0;
-                                        ui.label(
-                                            RichText::new(&lib.name)
-                                                .strong()
-                                                .size(12.5)
-                                                .color(palette.text_primary),
-                                        );
-                                        ui.label(
-                                            RichText::new(&lib.root)
-                                                .monospace()
-                                                .size(11.5)
-                                                .color(palette.text_muted),
-                                        )
-                                        .on_hover_text(&lib.root);
-                                    });
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        badge(
-                                            ui,
-                                            if lib.custom { "Custom" } else { "Detected" },
-                                            if lib.custom {
-                                                palette.accent
-                                            } else {
-                                                palette.text_muted
+                    ui.add_space(8.0);
+                    if self.libraries.is_empty() {
+                        ui.label(
+                            RichText::new("No game libraries detected.").color(palette.text_muted),
+                        );
+                    } else {
+                        for lib in &self.libraries {
+                            Frame::new()
+                                .fill(palette.bg_input)
+                                .stroke(Stroke::new(1.0_f32, palette.border))
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(full_inner_w - 24.0);
+                                    ui.horizontal(|ui| {
+                                        let path_w = (full_inner_w - 110.0).max(160.0);
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(path_w, 0.0),
+                                            Layout::top_down(Align::Min),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.y = 2.0;
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&lib.name)
+                                                            .strong()
+                                                            .size(12.5)
+                                                            .color(palette.text_primary),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&lib.root)
+                                                            .monospace()
+                                                            .size(11.5)
+                                                            .color(palette.text_muted),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(&lib.root);
                                             },
-                                            if lib.custom {
-                                                palette.accent_bg
-                                            } else {
-                                                palette.bg_card
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                pill_badge(
+                                                    ui,
+                                                    if lib.custom { "CUSTOM" } else { "DETECTED" },
+                                                    if lib.custom {
+                                                        palette.accent_text
+                                                    } else {
+                                                        palette.text_muted
+                                                    },
+                                                    if lib.custom {
+                                                        palette.accent_bg
+                                                    } else {
+                                                        palette.bg_card
+                                                    },
+                                                    Some(if lib.custom {
+                                                        palette.accent_border
+                                                    } else {
+                                                        palette.border
+                                                    }),
+                                                );
                                             },
                                         );
                                     });
                                 });
-                            });
-                        ui.add_space(5.0);
+                            ui.add_space(6.0);
+                        }
                     }
-                }
+                });
             });
 
             ui.add_space(12.0);
@@ -1490,69 +1810,95 @@ impl SettingsWindowContent {
             // Custom Game Folders
             let mut folder_changed = false;
             card_frame().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Custom game folders")
-                            .strong()
-                            .size(14.0)
-                            .color(palette.text_primary),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("+ Add Folder").clicked() {
-                            if let Some(dir) = browse_folder_dialog(hwnd) {
-                                let dir_str = dir.to_string_lossy().to_string();
-                                let norm = normalize_windows_path(&dir_str);
-                                if !self
-                                    .game_folders
-                                    .iter()
-                                    .any(|f| normalize_windows_path(f) == norm)
-                                {
-                                    self.game_folders.push(dir_str);
-                                    folder_changed = true;
-                                } else {
-                                    self.scanning = true;
-                                    self.status_text = "Scanning libraries…".to_string();
-                                    (self.on_action)(SettingsUiAction::RescanLibraries);
+                ui.vertical(|ui| {
+                    ui.set_width(full_inner_w);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Custom game folders")
+                                .strong()
+                                .size(14.0)
+                                .color(palette.text_primary),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let add_btn = egui::Button::new(
+                                RichText::new("+ Add Folder")
+                                    .strong()
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(0x06, 0x12, 0x06)),
+                            )
+                            .fill(palette.accent)
+                            .stroke(Stroke::NONE);
+                            if ui.add(add_btn).clicked() {
+                                if let Some(dir) = browse_folder_dialog(hwnd) {
+                                    let dir_str = dir.to_string_lossy().to_string();
+                                    let norm = normalize_windows_path(&dir_str);
+                                    if !self
+                                        .game_folders
+                                        .iter()
+                                        .any(|f| normalize_windows_path(f) == norm)
+                                    {
+                                        self.game_folders.push(dir_str);
+                                        folder_changed = true;
+                                    } else {
+                                        self.scanning = true;
+                                        self.status_text = "Scanning libraries…".to_string();
+                                        (self.on_action)(SettingsUiAction::RescanLibraries);
+                                    }
                                 }
                             }
-                        }
+                        });
                     });
-                });
-                ui.add_space(8.0);
-                if self.game_folders.is_empty() {
-                    ui.label(RichText::new("No custom folders added.").color(palette.text_muted));
-                } else {
-                    let mut remove_idx = None;
-                    for (idx, folder) in self.game_folders.iter().enumerate() {
-                        Frame::new()
-                            .fill(palette.bg_input)
-                            .stroke(Stroke::new(1.0_f32, palette.border))
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::symmetric(10, 7))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(folder)
-                                            .monospace()
-                                            .size(12.0)
-                                            .color(palette.text_primary),
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui.button("Remove").clicked() {
-                                            remove_idx = Some(idx);
-                                        }
+                    ui.add_space(8.0);
+                    if self.game_folders.is_empty() {
+                        ui.label(
+                            RichText::new("No custom folders added.").color(palette.text_muted),
+                        );
+                    } else {
+                        let mut remove_idx = None;
+                        for (idx, folder) in self.game_folders.iter().enumerate() {
+                            Frame::new()
+                                .fill(palette.bg_input)
+                                .stroke(Stroke::new(1.0_f32, palette.border))
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(full_inner_w - 24.0);
+                                    ui.horizontal(|ui| {
+                                        let path_w = (full_inner_w - 110.0).max(160.0);
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(path_w, 0.0),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(folder)
+                                                            .monospace()
+                                                            .size(12.0)
+                                                            .color(palette.text_primary),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(folder);
+                                            },
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if ui.button("Remove").clicked() {
+                                                    remove_idx = Some(idx);
+                                                }
+                                            },
+                                        );
                                     });
                                 });
-                            });
-                        ui.add_space(5.0);
+                            ui.add_space(6.0);
+                        }
+                        if let Some(idx) = remove_idx {
+                            self.game_folders.remove(idx);
+                            folder_changed = true;
+                        }
                     }
-                    if let Some(idx) = remove_idx {
-                        self.game_folders.remove(idx);
-                        folder_changed = true;
-                    }
-                }
+                });
             });
 
             if folder_changed {
@@ -1568,105 +1914,115 @@ impl SettingsWindowContent {
             Frame::new()
                 .fill(palette.bg_card)
                 .stroke(Stroke::new(1.0_f32, palette.border))
-                .corner_radius(CornerRadius::same(9))
-                .inner_margin(Margin::same(14))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(16))
         };
 
         ScrollArea::vertical().show(ui, |ui| {
+            let full_inner_w = (ui.available_width() - 42.0).max(360.0);
+
             card_frame().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new("Diagnostic logging")
-                        .strong()
-                        .size(14.0)
-                        .color(palette.text_primary),
-                );
-                ui.label(
-                    RichText::new(
-                        "Starts a dated per-program log in diagnostic-logs only while a configured executable is running. Keeps up to 10 log files.",
-                    )
-                    .size(12.0)
-                    .color(palette.text_muted),
-                );
-                ui.add_space(8.0);
-                if ui
-                    .checkbox(
+                ui.vertical(|ui| {
+                    ui.set_width(full_inner_w);
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.label(
+                        RichText::new("Diagnostic logging")
+                            .strong()
+                            .size(14.0)
+                            .color(palette.text_primary),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Starts a dated per-program log in diagnostic-logs only while a configured executable is running. Keeps up to 10 log files.",
+                        )
+                        .size(12.0)
+                        .color(palette.text_muted),
+                    );
+                    ui.add_space(4.0);
+                    if razer_checkbox(
+                        ui,
+                        palette,
                         &mut self.settings.diagnostic_logging,
                         "Enable diagnostic logging",
                     )
                     .changed()
-                {
-                    changed = true;
-                }
-                if self.settings.diagnostic_logging {
-                    ui.horizontal(|ui| {
-                        ui.add_space(22.0);
-                        if ui
-                            .checkbox(
+                    {
+                        changed = true;
+                    }
+                    if self.settings.diagnostic_logging {
+                        ui.horizontal(|ui| {
+                            ui.add_space(26.0);
+                            if razer_checkbox(
+                                ui,
+                                palette,
                                 &mut self.settings.verbose_diagnostic_logging,
                                 "Verbose diagnostics (process-scan & polling-loop details)",
                             )
                             .changed()
-                        {
-                            changed = true;
-                        }
-                    });
-                }
-                ui.add_space(8.0);
-                if ui.button("Open logs folder").clicked() {
-                    let _ = open_in_explorer(&self.diagnostic_logs_dir);
-                    (self.on_action)(SettingsUiAction::OpenDiagnosticLogs);
-                }
+                            {
+                                changed = true;
+                            }
+                        });
+                    }
+                    ui.add_space(6.0);
+                    if ui.button("Open logs folder").clicked() {
+                        let _ = open_in_explorer(&self.diagnostic_logs_dir);
+                        (self.on_action)(SettingsUiAction::OpenDiagnosticLogs);
+                    }
+                });
             });
 
             ui.add_space(12.0);
 
             card_frame().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new("Advanced")
-                        .strong()
-                        .size(14.0)
-                        .color(palette.text_primary),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "Recovery check interval ({MIN_POLLING_CHECK_INTERVAL_MS}–{MAX_POLLING_CHECK_INTERVAL_MS} ms, default 1500 ms). Foreground switching is event-driven."
-                    ))
-                    .size(12.0)
-                    .color(palette.text_muted),
-                );
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label("Polling check interval (ms):");
-                    let edit = egui::TextEdit::singleline(&mut self.polling_interval_text)
-                        .desired_width(90.0);
-                    let resp = ui.add(edit);
-                    if resp.lost_focus() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        if let Ok(val) = self.polling_interval_text.trim().parse::<u64>() {
-                            if (MIN_POLLING_CHECK_INTERVAL_MS..=MAX_POLLING_CHECK_INTERVAL_MS)
-                                .contains(&val)
-                            {
-                                if val != self.settings.polling_check_interval_ms {
-                                    self.settings.polling_check_interval_ms = val;
-                                    changed = true;
+                ui.vertical(|ui| {
+                    ui.set_width(full_inner_w);
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.label(
+                        RichText::new("Advanced")
+                            .strong()
+                            .size(14.0)
+                            .color(palette.text_primary),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "Recovery check interval ({MIN_POLLING_CHECK_INTERVAL_MS}–{MAX_POLLING_CHECK_INTERVAL_MS} ms, default 1500 ms). Foreground switching is event-driven."
+                        ))
+                        .size(12.0)
+                        .color(palette.text_muted),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Polling check interval (ms):");
+                        let edit = egui::TextEdit::singleline(&mut self.polling_interval_text)
+                            .desired_width(96.0);
+                        let resp = ui.add_sized(Vec2::new(96.0, 30.0), edit);
+                        if resp.lost_focus() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            if let Ok(val) = self.polling_interval_text.trim().parse::<u64>() {
+                                if (MIN_POLLING_CHECK_INTERVAL_MS..=MAX_POLLING_CHECK_INTERVAL_MS)
+                                    .contains(&val)
+                                {
+                                    if val != self.settings.polling_check_interval_ms {
+                                        self.settings.polling_check_interval_ms = val;
+                                        changed = true;
+                                    }
+                                } else {
+                                    self.polling_interval_text =
+                                        self.settings.polling_check_interval_ms.to_string();
                                 }
                             } else {
                                 self.polling_interval_text =
                                     self.settings.polling_check_interval_ms.to_string();
                             }
-                        } else {
-                            self.polling_interval_text =
-                                self.settings.polling_check_interval_ms.to_string();
                         }
+                    });
+
+                    ui.add_space(6.0);
+                    if ui.button("Open config.ini").clicked() {
+                        let _ = open_in_notepad(&self.config_ini_path);
+                        (self.on_action)(SettingsUiAction::OpenConfigIni);
                     }
                 });
-
-                ui.add_space(10.0);
-                if ui.button("Open config.ini").clicked() {
-                    let _ = open_in_notepad(&self.config_ini_path);
-                    (self.on_action)(SettingsUiAction::OpenConfigIni);
-                }
             });
         });
 
@@ -1866,7 +2222,7 @@ impl SettingsWindowContent {
 
                 if turbo_supported {
                     ui.add_space(10.0);
-                    ui.checkbox(&mut modal.turbo_mode, "Turbo Mode for this game");
+                    razer_checkbox(ui, palette, &mut modal.turbo_mode, "Turbo Mode for this game");
                     ui.label(
                         RichText::new(
                             "Pulsar X2 CrazyLight only. Automatically turns off when this game no longer matches. Uses this game's detection mode.",
@@ -1877,7 +2233,7 @@ impl SettingsWindowContent {
                 }
 
                 ui.add_space(8.0);
-                ui.checkbox(&mut modal.hidden, "Hide and ignore this game");
+                razer_checkbox(ui, palette, &mut modal.hidden, "Hide and ignore this game");
 
                 if let Some(err) = &modal.error {
                     ui.add_space(6.0);
@@ -1943,14 +2299,167 @@ impl SettingsWindowContent {
     }
 }
 
-fn badge(ui: &mut egui::Ui, label: &str, text_col: Color32, fill: Color32) {
-    Frame::new()
-        .fill(fill)
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(6, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(label).size(10.5).color(text_col));
-        });
+fn pill_badge(
+    ui: &mut egui::Ui,
+    label: &str,
+    text_col: Color32,
+    fill: Color32,
+    border: Option<Color32>,
+) {
+    let galley =
+        ui.painter()
+            .layout_no_wrap(label.to_string(), egui::FontId::proportional(9.5), text_col);
+    let size = Vec2::new(galley.size().x + 12.0, 18.0);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().rect_filled(rect, 9.0, fill);
+    if let Some(bcol) = border {
+        ui.painter().rect_stroke(
+            rect,
+            9.0,
+            Stroke::new(1.0_f32, bcol),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let pos = egui::pos2(
+        rect.center().x - galley.size().x * 0.5,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    ui.painter().galley(pos, galley, text_col);
+}
+
+fn razer_checkbox(
+    ui: &mut egui::Ui,
+    palette: &AppPalette,
+    checked: &mut bool,
+    label: &str,
+) -> egui::Response {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 9.0;
+        let (box_rect, mut resp) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::click());
+        let text_resp = ui.add(
+            egui::Label::new(RichText::new(label).size(13.0).color(palette.text_primary))
+                .sense(egui::Sense::click()),
+        );
+        if resp.hovered() || text_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() || text_resp.clicked() {
+            *checked = !*checked;
+            resp.mark_changed();
+        }
+        let hovered = resp.hovered() || text_resp.hovered();
+        let (fill, stroke) = if *checked {
+            (palette.accent, Stroke::NONE)
+        } else {
+            (
+                palette.bg_input,
+                Stroke::new(
+                    1.2_f32,
+                    if hovered {
+                        palette.accent
+                    } else {
+                        palette.border_strong
+                    },
+                ),
+            )
+        };
+        ui.painter().rect_filled(box_rect, 4.0, fill);
+        if stroke != Stroke::NONE {
+            ui.painter()
+                .rect_stroke(box_rect, 4.0, stroke, egui::StrokeKind::Inside);
+        }
+        if *checked {
+            let p1 = egui::pos2(box_rect.left() + 4.0, box_rect.center().y + 0.5);
+            let p2 = egui::pos2(box_rect.left() + 7.5, box_rect.bottom() - 4.5);
+            let p3 = egui::pos2(box_rect.right() - 3.8, box_rect.top() + 4.5);
+            let check_stroke = Stroke::new(2.0_f32, Color32::from_rgb(0x06, 0x12, 0x06));
+            ui.painter().line_segment([p1, p2], check_stroke);
+            ui.painter().line_segment([p2, p3], check_stroke);
+        }
+        resp
+    })
+    .inner
+}
+
+fn draw_nav_icon(painter: &egui::Painter, rect: egui::Rect, page: SettingsPage, color: Color32) {
+    let stroke = Stroke::new(1.5_f32, color);
+    match page {
+        SettingsPage::General => {
+            // Two crisp horizontal slider bars with knobs
+            let y1 = rect.top() + rect.height() * 0.30;
+            let y2 = rect.top() + rect.height() * 0.70;
+            painter.line_segment(
+                [
+                    egui::pos2(rect.left() + 1.0, y1),
+                    egui::pos2(rect.right() - 1.0, y1),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(rect.left() + 1.0, y2),
+                    egui::pos2(rect.right() - 1.0, y2),
+                ],
+                stroke,
+            );
+            painter.circle_filled(
+                egui::pos2(rect.left() + rect.width() * 0.34, y1),
+                2.5,
+                color,
+            );
+            painter.circle_filled(
+                egui::pos2(rect.left() + rect.width() * 0.68, y2),
+                2.5,
+                color,
+            );
+        }
+        SettingsPage::Games => {
+            // 2x2 rounded grid tiles
+            let gap = 2.5;
+            let cell = (rect.width() - gap) * 0.5;
+            for r in 0..2 {
+                for c in 0..2 {
+                    let min = egui::pos2(
+                        rect.left() + c as f32 * (cell + gap),
+                        rect.top() + r as f32 * (cell + gap),
+                    );
+                    painter.rect_filled(
+                        egui::Rect::from_min_size(min, Vec2::splat(cell)),
+                        1.8,
+                        color,
+                    );
+                }
+            }
+        }
+        SettingsPage::Libraries => {
+            // Clean folder outline
+            let body = egui::Rect::from_min_max(
+                egui::pos2(rect.left() + 1.0, rect.top() + 3.5),
+                egui::pos2(rect.right() - 1.0, rect.bottom() - 1.5),
+            );
+            painter.rect_stroke(body, 2.0, stroke, egui::StrokeKind::Inside);
+            let tab = egui::Rect::from_min_max(
+                egui::pos2(rect.left() + 1.0, rect.top() + 1.5),
+                egui::pos2(rect.left() + rect.width() * 0.48, rect.top() + 4.5),
+            );
+            painter.rect_filled(tab, 1.0, color);
+        }
+        SettingsPage::Diagnostics => {
+            // Activity / pulse waveform
+            let cy = rect.center().y;
+            let pts = [
+                egui::pos2(rect.left() + 0.5, cy),
+                egui::pos2(rect.left() + rect.width() * 0.28, cy),
+                egui::pos2(rect.left() + rect.width() * 0.44, rect.top() + 2.0),
+                egui::pos2(rect.left() + rect.width() * 0.62, rect.bottom() - 2.0),
+                egui::pos2(rect.left() + rect.width() * 0.76, cy),
+                egui::pos2(rect.right() - 0.5, cy),
+            ];
+            for seg in pts.windows(2) {
+                painter.line_segment([seg[0], seg[1]], stroke);
+            }
+        }
+    }
 }
 
 impl EguiWindowContent for SettingsWindowContent {
@@ -1959,10 +2468,11 @@ impl EguiWindowContent for SettingsWindowContent {
 
         egui::SidePanel::left("settings_sidebar")
             .resizable(false)
-            .exact_width(226.0)
+            .exact_width(218.0)
             .frame(
                 Frame::new()
                     .fill(palette.bg_sidebar)
+                    .stroke(Stroke::new(1.0_f32, palette.border))
                     .inner_margin(Margin::same(14)),
             )
             .show(ctx, |ui| {
@@ -1973,7 +2483,7 @@ impl EguiWindowContent for SettingsWindowContent {
             .frame(
                 Frame::new()
                     .fill(palette.bg_window)
-                    .inner_margin(Margin::same(20)),
+                    .inner_margin(Margin::symmetric(24, 18)),
             )
             .show(ctx, |ui| {
                 self.render_topbar(ui, palette);
