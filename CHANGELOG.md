@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Changed
+
+- Rewrote the Windows application as a standalone native Rust binary (`razerautopollingrate.exe`), eliminating Electron, Node.js, WebView2, and all runtime PowerShell helper processes while preserving full `%APPDATA%\RazerAutoPollingRate` configuration, Razer/Pulsar hardware protocol, Turbo Mode, battery calibration, and wireless sleep-preservation parity.
+- Replaced foreground-window and HID/Raw Input polling helpers with event-driven Win32 APIs (`SetWinEventHook`, `RegisterRawInputDevices`, `WM_DEVICECHANGE`, `RegisterHotKey`, native SetupAPI/HID/WinUSB I/O, and native Win32 tray + CPU-rendered `egui` UI with zero GPU driver overhead).
+- Migrated packaging, in-app self-updates, CI, Dependabot, and supply-chain security scanning to Rust (`Inno Setup` installer, portable `.zip` with pure-Rust staging and rollback, Scoop-compatible artifact layout, and `cargo-audit` / RustSec).
+
 ### Added
 
 - Added CrazyLight battery percentage below the polling rate in the tray icon, plus battery and charging status in the tooltip and Settings. Battery reads are refreshed once a minute and unavailable readings do not interrupt automatic rate switching.

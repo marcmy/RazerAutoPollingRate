@@ -1,8 +1,8 @@
 # Razer Auto Polling Rate
 
-A Windows tray app for automatically switching polling rates on supported Razer and Pulsar gaming mice based on the app or game you are using.
+A lightweight, native Rust Windows tray app for automatically switching polling rates on supported Razer and Pulsar gaming mice based on the app or game you are using — with zero Electron, Node.js, WebView2, or runtime PowerShell helpers.
 
-This maintained fork adds foreground-window switching, full executable path rules, a tray settings GUI, validated Pulsar X2 CrazyLight support, per-game CrazyLight Turbo Mode automation, safer config parsing, tests, CI, and Windows release packaging.
+This maintained fork provides event-driven foreground-window switching (`SetWinEventHook`), native Win32 Raw Input & HID/USB device support, full executable path rules, a native Settings GUI, validated Pulsar X2 CrazyLight support, per-game CrazyLight Turbo Mode automation, safer config parsing, comprehensive Rust regression tests, CI, and Windows Inno Setup / portable / Scoop packaging. See [docs/benchmarks.md](docs/benchmarks.md) for measured startup, memory, CPU, installer size, and switching-latency comparisons against the previous Electron implementation.
 
 Original project credit is preserved for Philip B and the upstream fork by Neil C / nchaudhury.
 
@@ -170,7 +170,7 @@ If Windows exposes the full executable path, the picked rule uses the full path.
 - Razer Synapse may display stale polling-rate values while this app controls the dongle.
 - If Synapse also tries to change polling rate, the two apps may fight over the setting.
 - If 8000 Hz is requested on unsupported hardware, the app falls back to 4000 Hz and logs/shows a warning.
-- The app currently checks for changes every 1500 ms, so switching is not instant but should feel responsive.
+- Foreground-window switching reacts immediately via Win32 `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)`, while Razer Synapse-drift verification and running-process mode retain lightweight background recovery checks (default 1500 ms).
 
 ## Troubleshooting
 
@@ -212,18 +212,32 @@ Toggle Autostart off and back on in Settings. The app updates both the startup s
 
 ## Development
 
-Use Node.js 22.13.0 or newer for the Electron Forge build tools. CI uses Node.js 22.
+Requires a stable Rust toolchain (`x86_64-pc-windows-msvc`) and, for building the Windows installer locally, [Inno Setup](https://jrsoftware.org/isinfo.php) (`iscc`).
 
 ```powershell
-npm ci
-npm test
-npm run package
-npm run make
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --locked
+cargo build --release --locked
 ```
 
-The project includes Node test coverage for config parsing, process/path matching, foreground-process lookup behavior, Razer and CrazyLight protocol handling, Turbo Mode automation, updater behavior, rate mapping, 8 kHz compatibility fallback, and polling-check overlap protection.
+To package a local portable ZIP and Inno Setup installer:
 
-CI runs the automated test suite on pushes and pull requests. Application-affecting commits merged to `main` are stamped with a `YYYYMMDD.HHMM` CalVer, built into Windows installers, published as the latest rolling GitHub release, and mirrored to the Scoop bucket. Workflow, docs, tests, and repository-metadata-only changes do not create rolling releases.
+```powershell
+.\target\release\release_tools.exe package-portable .\target\release\razerautopollingrate.exe 1.3.6 .\out\make\RazerAutoPollingRate-1.3.6-win64-portable.zip .\out\staging\version.json
+.\target\release\release_tools.exe validate-update-package .\out\make\RazerAutoPollingRate-1.3.6-win64-portable.zip 1.3.6 --version-field version
+iscc /DDisplayVersion=1.3.6 /DInternalVersion=1.3.6.0 .\installer\RazerAutoPollingRate.iss
+```
+
+Read-only CLI diagnostics built into `razerautopollingrate.exe`:
+
+- `--print-version` — print the build's display version (`YYYYMMDD.HHMM` for rolling builds or SemVer)
+- `--smoke-usb` — enumerate connected USB/HID mice without sending protocol writes
+- `--probe-pulsar` — read-only discovery and status probe for a connected Pulsar X2 CrazyLight
+
+The project includes Rust regression test coverage for config parsing and migration, process/path matching, foreground-process lookup behavior, game library discovery, Razer and CrazyLight HID/USB protocol handling, battery calibration and smoothing, wireless idle sleep preservation, Turbo Mode automation, native Raw Input filtering, tray icon rendering, Settings save-race safety, updater staging/rollback, and release packaging.
+
+CI runs formatting, Clippy, RustSec dependency audits, and the full automated test suite on pushes and pull requests. Application-affecting commits merged to `main` are stamped with a `YYYYMMDD.HHMM` CalVer, built into Windows Inno Setup installers and portable ZIPs, published as the latest rolling GitHub release, and mirrored to the Scoop bucket. Workflow, docs, tests, and repository-metadata-only changes do not create rolling releases.
 
 ## Manual Hardware Test Checklist
 
@@ -242,4 +256,4 @@ Automated tests mock parsing, matching, rate selection, protocol, updater, and c
 
 ## License
 
-ISC. See `package.json` for project metadata.
+ISC. See `Cargo.toml` for project metadata.

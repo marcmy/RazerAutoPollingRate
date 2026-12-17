@@ -1,0 +1,2667 @@
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use chrono::Utc;
+use serde_json::{Map, Value};
+
+use crate::app::state::{
+    build_editor_config_entries, build_game_cards, EditorRule, RuntimeStatus, SettingsSavePayload,
+    SettingsSaveResult, SettingsSnapshot,
+};
+use crate::config::app_config::{read_app_config, write_app_config, AppSettings, DetectionMode};
+use crate::config::game_metadata::{is_game_hidden, is_rule_hidden, normalize_game_metadata};
+use crate::config::migration::{ensure_config_file, AppPaths};
+use crate::config::rates::{parse_polling_rate, resolve_supported_polling_rate};
+use crate::config::rules::{
+    format_rule_target, is_same_rule_target, parse_process_config, RuleEntry,
+};
+use crate::config::store::PersistentStore;
+use crate::games::icons::get_executable_icon_rgba;
+use crate::games::libraries::{
+    discover_game_libraries, game_for_executable, scan_library_games, DiscoveredGame, DiscoveryEnv,
+    GameLibrary, RealLibraryFs,
+};
+use crate::hardware::activity::MouseActivityTracker;
+use crate::hardware::devices::CRAZYLIGHT_WIRELESS_PID;
+use crate::hardware::idle::{IdleCheckInput, MouseIdlePolicy};
+use crate::hardware::pulsar_backend::{CrazyLightDiscoveryCache, PulsarCrazyLightBackend};
+use crate::hardware::raw_input::{RawMouseEvent, RawMouseFilter};
+use crate::hardware::razer_backend::{NusbRazerUsbProvider, RazerBackend};
+use crate::hardware::runtime::{select_preferred_mouse_backend, CheckGuard, GuardRunResult};
+use crate::hardware::telemetry::{format_mouse_telemetry, MouseTelemetryReader};
+use crate::hardware::turbo::{apply_turbo_mode, desired_turbo_target, supports_turbo_mode};
+use crate::hardware::win_hid::close_all_native_hid_output_handles;
+use crate::hardware::win_usb_enum::list_usb_devices_native;
+use crate::logging::diagnostic::{
+    DiagnosticLogger, DiagnosticSessionTarget, DEFAULT_MAX_LOG_FILES,
+};
+use crate::logging::error_log::ErrorLogger;
+use crate::platform::autostart::apply_autostart;
+use crate::platform::dialogs::show_message_box;
+use crate::process::discovery::{
+    get_foreground_process_snapshot, get_running_processes, ForegroundMissCache,
+};
+use crate::process::matching::{
+    rule_needs_running_processes, select_configured_polling_rate, select_target_polling_rate,
+    MatchOptions, PollingSelection, ProcessInfo, SelectionSource,
+};
+use crate::tray::icons::{
+    get_polling_rate_from_icon_path, load_colorized_rate_icon, load_loading_icon, PixelFormat,
+    TrayIconBitmapCache,
+};
+use crate::tray::shell_tray::{compose_tray_tooltip, TrayMenuState};
+use crate::ui::settings_window::{SettingsBackendUpdate, SettingsSharedBridge, SettingsUiAction};
+use crate::ui::update_windows::{format_byte_count, UpdateProgressState};
+use crate::updater::client::{
+    download_file, fetch_json, verify_file_digest, UPDATE_API_URL, UPDATE_RELEASES_URL,
+};
+use crate::updater::coordinator::{UpdateCheckOutcome, UpdateCoordinator};
+use crate::updater::installer::{
+    detect_install_kind, launch_detached_native_updater, stage_update_package,
+    verify_install_directory_writable, InstallKind,
+};
+use crate::updater::version::{
+    build_recent_changelog_entries, current_app_display_version, is_game_active,
+    select_full_package_asset, select_setup_asset, should_show_installed_changelog, ChangelogEntry,
+    PendingChangelog, ReleaseInfo,
+};
+
+const UPDATE_STARTUP_DELAY: Duration = Duration::from_secs(10);
+const UPDATE_POLL_INTERVAL: Duration = Duration::from_secs(3600);
+
+fn epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn is_isolated_user_data_override() -> bool {
+    std::env::var("RAPR_USER_DATA_DIR")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
+fn monotonic_ms(start: Instant) -> u64 {
+    start.elapsed().as_millis() as u64
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateOperation {
+    Idle,
+    Checking,
+    Downloading,
+    Installing,
+}
+
+#[derive(Debug, Clone)]
+pub enum WorkerCommand {
+    ForegroundChanged,
+    RawMouse(RawMouseEvent),
+    DeviceChanged,
+    ToggleDetection(bool),
+    SettingsWindowOpen(bool),
+    SaveSettings {
+        revision: u64,
+        payload: SettingsSavePayload,
+    },
+    RescanLibraries,
+    PickWindowCaptured(ProcessInfo),
+    CheckUpdates {
+        manual: bool,
+    },
+    PromptAnswered {
+        release: ReleaseInfo,
+        install: bool,
+    },
+    Shutdown,
+}
+
+#[derive(Debug, Clone)]
+pub enum UiNotification {
+    UpdateTray {
+        icon_name: String,
+        tooltip: String,
+        rate_for_battery: Option<u32>,
+        battery_percent: Option<u8>,
+        charging: Option<bool>,
+        has_device: bool,
+        menu: TrayMenuState,
+    },
+    ShowUpdatePrompt {
+        release: ReleaseInfo,
+        current_version: String,
+    },
+    ShowUpdateProgress {
+        version: String,
+    },
+    CloseUpdateProgress,
+    ShowUpdateChangelog {
+        releases: Vec<ChangelogEntry>,
+    },
+    ShowMessageBox {
+        title: String,
+        message: String,
+        is_error: bool,
+    },
+    QuitApp,
+}
+
+struct WorkerSignal {
+    queue: Mutex<Vec<WorkerCommand>>,
+    cvar: Condvar,
+}
+
+impl WorkerSignal {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(Vec::new()),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn push(&self, cmd: WorkerCommand) {
+        if let Ok(mut q) = self.queue.lock() {
+            q.push(cmd);
+            self.cvar.notify_one();
+        }
+    }
+
+    fn drain_or_wait(&self, timeout: Option<Duration>) -> Vec<WorkerCommand> {
+        let Ok(mut q) = self.queue.lock() else {
+            return Vec::new();
+        };
+        if !q.is_empty() {
+            return std::mem::take(&mut *q);
+        }
+        match timeout {
+            Some(dur) => {
+                let (mut guard, _) = self
+                    .cvar
+                    .wait_timeout(q, dur)
+                    .unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *guard)
+            }
+            None => {
+                let mut guard = self.cvar.wait(q).unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *guard)
+            }
+        }
+    }
+}
+
+pub struct SharedAppRuntime {
+    pub paths: AppPaths,
+    pub app_display_version: String,
+    pub start_instant: Instant,
+    pub error_logger: ErrorLogger,
+    pub settings_bridge: Arc<SettingsSharedBridge>,
+    pub runtime_snapshot: Mutex<RuntimeStatus>,
+    pub tray_menu_state: Mutex<TrayMenuState>,
+    pub update_progress_state: Arc<Mutex<UpdateProgressState>>,
+    pub ui_events: Mutex<Vec<UiNotification>>,
+    pub store: Mutex<PersistentStore>,
+    pub libraries: Mutex<Vec<GameLibrary>>,
+    pub scanned_games: Mutex<Vec<DiscoveredGame>>,
+    pub settings_window_open: AtomicBool,
+    pub picking_window: AtomicBool,
+    worker_signal: Arc<WorkerSignal>,
+    ui_hwnd: Mutex<isize>,
+    settings_hwnd: Mutex<isize>,
+    progress_hwnd: Mutex<isize>,
+}
+
+impl SharedAppRuntime {
+    pub fn post_worker(&self, cmd: WorkerCommand) {
+        self.worker_signal.push(cmd);
+    }
+
+    pub fn push_ui_notification(&self, notif: UiNotification) {
+        if let Ok(mut q) = self.ui_events.lock() {
+            q.push(notif);
+        }
+        self.wake_ui_window();
+    }
+
+    #[cfg(windows)]
+    pub fn wake_ui_window(&self) {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+        if let Ok(raw) = self.ui_hwnd.lock() {
+            if *raw != 0 {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(*raw as *mut _)),
+                        WM_APP_BACKEND_NOTIFY,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn wake_ui_window(&self) {}
+
+    #[cfg(windows)]
+    pub fn invalidate_settings_window(&self) {
+        use windows::Win32::Foundation::HWND;
+        if let Ok(raw) = self.settings_hwnd.lock() {
+            if *raw != 0 {
+                crate::ui::win32_host::win32_impl::invalidate_window(HWND(*raw as *mut _));
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn invalidate_settings_window(&self) {}
+
+    #[cfg(windows)]
+    pub fn invalidate_progress_window(&self) {
+        use windows::Win32::Foundation::HWND;
+        if let Ok(raw) = self.progress_hwnd.lock() {
+            if *raw != 0 {
+                crate::ui::win32_host::win32_impl::invalidate_window(HWND(*raw as *mut _));
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn invalidate_progress_window(&self) {}
+
+    pub fn load_settings_snapshot(&self) -> SettingsSnapshot {
+        let cfg = read_app_config(&self.paths.config_ini);
+        let env = DiscoveryEnv::from_system();
+        let libs = discover_game_libraries(
+            &cfg.game_folders,
+            cfg.settings.auto_detect_games,
+            &env,
+            &RealLibraryFs,
+        );
+        let scanned = scan_library_games(&libs, &RealLibraryFs);
+        let cards = build_game_cards(
+            &scanned,
+            &cfg.entries,
+            &cfg.game_metadata,
+            &get_executable_icon_rgba,
+        );
+
+        if let Ok(mut g) = self.libraries.lock() {
+            *g = libs.clone();
+        }
+        if let Ok(mut g) = self.scanned_games.lock() {
+            *g = scanned;
+        }
+        let runtime = self
+            .runtime_snapshot
+            .lock()
+            .map(|r| r.clone())
+            .unwrap_or_default();
+
+        SettingsSnapshot {
+            app_version: self.app_display_version.clone(),
+            settings: cfg.settings,
+            rules: cfg.entries.iter().map(EditorRule::from_entry).collect(),
+            game_folders: cfg.game_folders,
+            game_metadata: cfg.game_metadata,
+            libraries: libs,
+            games: cards,
+            runtime,
+            warnings: cfg.warnings,
+        }
+    }
+}
+
+#[cfg(windows)]
+const WM_APP_BACKEND_NOTIFY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 20;
+
+fn get_polling_rate_icon_name(polling_rate: u32, is_active: bool) -> String {
+    if polling_rate == 8000 {
+        "8000a.png".to_string()
+    } else if is_active {
+        format!("{polling_rate}a.png")
+    } else {
+        format!("{polling_rate}.png")
+    }
+}
+
+struct BackendEngine {
+    shared: Arc<SharedAppRuntime>,
+    settings: AppSettings,
+    detection_enabled: bool,
+    turbo_automation_used: bool,
+    last_polling_error: Option<String>,
+    last_rate_warning: Option<String>,
+    library_config_key: String,
+    foreground_cache: ForegroundMissCache,
+    diagnostic_logger: DiagnosticLogger,
+    activity_tracker: Arc<Mutex<MouseActivityTracker>>,
+    crazylight_cache: Arc<CrazyLightDiscoveryCache>,
+    idle_policy: MouseIdlePolicy,
+    telemetry_reader: MouseTelemetryReader,
+    check_guard: CheckGuard,
+    runtime: RuntimeStatus,
+    verified_tray: Option<(String, String)>,
+    last_tray_key: String,
+    last_verified_wireless_crazylight: bool,
+    update_coordinator: UpdateCoordinator,
+    update_operation: UpdateOperation,
+    next_auto_update_check: Option<Instant>,
+    updates_enabled_env: bool,
+}
+
+impl BackendEngine {
+    fn new(shared: Arc<SharedAppRuntime>, initial_settings: AppSettings) -> Self {
+        let initial_battery_history: Option<HashMap<String, Value>> = shared
+            .store
+            .lock()
+            .ok()
+            .and_then(|s| s.get("mouseBatteryHistory"));
+
+        let store_for_battery = Arc::clone(&shared);
+        let telemetry_reader = MouseTelemetryReader::new(initial_battery_history, move |history| {
+            if let Ok(mut store) = store_for_battery.store.lock() {
+                let _ = store.set("mouseBatteryHistory", history);
+            }
+        });
+
+        let (initial_pending, last_checked_at) = shared
+            .store
+            .lock()
+            .ok()
+            .map(|s| {
+                let pending: Option<ReleaseInfo> = s.get("updates.pendingRelease");
+                let last: i64 = s.get("updates.lastCheckedAt").unwrap_or(0);
+                (pending, last)
+            })
+            .unwrap_or((None, 0));
+
+        let update_coordinator = UpdateCoordinator::new(
+            shared.app_display_version.clone(),
+            initial_pending.clone(),
+            last_checked_at,
+        );
+        if update_coordinator.pending_release().is_none() && initial_pending.is_some() {
+            if let Ok(mut s) = shared.store.lock() {
+                let _ = s.delete("updates.pendingRelease");
+            }
+        }
+
+        let updates_enabled_env = !cfg!(debug_assertions)
+            || std::env::var("RAPR_ENABLE_UPDATES").ok().as_deref() == Some("1");
+        let next_auto_update_check =
+            if updates_enabled_env && initial_settings.automatic_update_checks {
+                Some(Instant::now() + UPDATE_STARTUP_DELAY)
+            } else {
+                None
+            };
+
+        let runtime = RuntimeStatus {
+            requested_target: initial_settings.inactive_polling_rate,
+            target_rate: initial_settings.inactive_polling_rate,
+            ..Default::default()
+        };
+
+        Self {
+            diagnostic_logger: DiagnosticLogger::new(
+                shared.paths.diagnostic_logs_dir.clone(),
+                DEFAULT_MAX_LOG_FILES,
+            ),
+            shared,
+            settings: initial_settings,
+            detection_enabled: true,
+            turbo_automation_used: false,
+            last_polling_error: None,
+            last_rate_warning: None,
+            library_config_key: String::new(),
+            foreground_cache: ForegroundMissCache::new(),
+            activity_tracker: Arc::new(Mutex::new(MouseActivityTracker::new())),
+            crazylight_cache: Arc::new(CrazyLightDiscoveryCache::new()),
+            idle_policy: MouseIdlePolicy::new(0),
+            telemetry_reader,
+            check_guard: CheckGuard::new(),
+            runtime,
+            verified_tray: None,
+            last_tray_key: String::new(),
+            last_verified_wireless_crazylight: false,
+            update_coordinator,
+            update_operation: UpdateOperation::Idle,
+            next_auto_update_check,
+            updates_enabled_env,
+        }
+    }
+
+    fn current_menu_state(&self) -> TrayMenuState {
+        let update_label = match self.update_operation {
+            UpdateOperation::Checking => "Checking for Updates...".to_string(),
+            UpdateOperation::Downloading => "Downloading Update...".to_string(),
+            UpdateOperation::Installing => "Installing Update...".to_string(),
+            UpdateOperation::Idle => match self.update_coordinator.pending_release() {
+                Some(rel) => format!("Update Available: {}", rel.tag_name),
+                None => "Check for Updates".to_string(),
+            },
+        };
+        TrayMenuState {
+            detection_enabled: self.detection_enabled,
+            picking_window: self.shared.picking_window.load(Ordering::Relaxed),
+            update_label,
+            update_enabled: self.updates_enabled_env
+                && self.update_operation == UpdateOperation::Idle,
+        }
+    }
+
+    fn push_tray(&mut self, icon_name: &str, primary_tooltip: &str) {
+        let rate = get_polling_rate_from_icon_path(icon_name);
+        let mouse_details = if self.runtime.device_name.is_some() {
+            let formatted = format_mouse_telemetry(
+                self.runtime.connection,
+                self.runtime.battery_percent,
+                self.runtime.charging,
+                self.runtime.queries_paused,
+            );
+            if formatted.is_empty() {
+                None
+            } else {
+                Some(formatted)
+            }
+        } else {
+            None
+        };
+        let full_tooltip = compose_tray_tooltip(
+            primary_tooltip,
+            mouse_details.as_deref(),
+            self.runtime.turbo_supported && self.runtime.turbo_mode_ambiguous,
+        );
+        let menu = self.current_menu_state();
+        if let Ok(mut m) = self.shared.tray_menu_state.lock() {
+            *m = menu.clone();
+        }
+        self.shared
+            .push_ui_notification(UiNotification::UpdateTray {
+                icon_name: icon_name.to_string(),
+                tooltip: full_tooltip,
+                rate_for_battery: rate,
+                battery_percent: self.runtime.battery_percent,
+                charging: self.runtime.charging,
+                has_device: self.runtime.device_name.is_some(),
+                menu,
+            });
+    }
+
+    fn publish_runtime_to_ui(&self) {
+        let mut snap = self.runtime.clone();
+        snap.enabled = self.detection_enabled;
+        if let Ok(mut g) = self.shared.runtime_snapshot.lock() {
+            *g = snap.clone();
+        }
+        if self.shared.settings_window_open.load(Ordering::Relaxed) {
+            self.shared
+                .settings_bridge
+                .push(SettingsBackendUpdate::Runtime(snap));
+            self.shared.invalidate_settings_window();
+        }
+    }
+
+    fn sync_libraries(&mut self, settings: &AppSettings, game_folders: &[String], force: bool) {
+        let key = serde_json::json!({
+            "auto": settings.auto_detect_games,
+            "folders": game_folders,
+        })
+        .to_string();
+        if !force && key == self.library_config_key {
+            return;
+        }
+        let env = DiscoveryEnv::from_system();
+        let libs = discover_game_libraries(
+            game_folders,
+            settings.auto_detect_games,
+            &env,
+            &RealLibraryFs,
+        );
+        if let Ok(mut g) = self.shared.libraries.lock() {
+            *g = libs;
+        }
+        self.library_config_key = key;
+    }
+
+    fn record_diag(
+        &mut self,
+        event: &str,
+        details: Map<String, Value>,
+        verbose: bool,
+        key: Option<&str>,
+    ) {
+        self.diagnostic_logger
+            .record(event, &details, verbose, key, Utc::now());
+    }
+
+    fn run_guarded_check(&mut self, first_run: bool) {
+        let res = self.check_guard.try_run(|| ());
+        match res {
+            GuardRunResult::Skipped => {
+                let mut m = Map::new();
+                m.insert(
+                    "reason".to_string(),
+                    Value::String("previous check still running".to_string()),
+                );
+                self.record_diag("polling_check_skipped", m, true, None);
+            }
+            GuardRunResult::Ran { .. } => {
+                self.check_polling_rate(first_run);
+            }
+        }
+    }
+
+    fn check_polling_rate(&mut self, first_run: bool) {
+        let now_mono = monotonic_ms(self.shared.start_instant);
+        let now_epoch = epoch_ms();
+        let cfg = read_app_config(&self.shared.paths.config_ini);
+        for w in &cfg.warnings {
+            self.shared.error_logger.log(w, true);
+        }
+        self.settings = cfg.settings.clone();
+        self.sync_libraries(&cfg.settings, &cfg.game_folders, false);
+
+        let active_entries: Vec<RuleEntry> = cfg
+            .entries
+            .iter()
+            .filter(|e| !is_rule_hidden(e, &cfg.game_metadata))
+            .cloned()
+            .collect();
+
+        self.runtime.queries_paused = false;
+        self.last_verified_wireless_crazylight = false;
+
+        let foreground_process = if !self.detection_enabled {
+            self.foreground_cache.clear();
+            None
+        } else {
+            let observed = get_foreground_process_snapshot();
+            self.foreground_cache.update(observed, now_mono)
+        };
+
+        let needs_running = self.settings.diagnostic_logging
+            || (self.detection_enabled
+                && active_entries
+                    .iter()
+                    .any(|e| rule_needs_running_processes(e, self.settings.detection_mode)));
+
+        let mut running_processes: Option<Vec<ProcessInfo>> = None;
+        let mut running_error: Option<String> = None;
+        if needs_running {
+            match get_running_processes() {
+                Ok(list) => running_processes = Some(list),
+                Err(err) => running_error = Some(err.to_string()),
+            }
+        }
+
+        // Update diagnostic session (uses running-process matching even in foreground mode)
+        let mut logging_matched: Option<String> = None;
+        if !self.settings.diagnostic_logging {
+            self.diagnostic_logger
+                .update_session(false, false, None, Utc::now());
+        } else if let Some(ref procs) = running_processes {
+            let sel = select_target_polling_rate(
+                &active_entries,
+                procs,
+                self.settings.inactive_polling_rate,
+                self.settings.default_game_polling_rate,
+            );
+            logging_matched = sel.matched_process.clone();
+            let target = DiagnosticSessionTarget {
+                matched_process: sel.matched_process,
+                target_rate: sel.target_rate,
+            };
+            self.diagnostic_logger.update_session(
+                true,
+                self.settings.verbose_diagnostic_logging,
+                Some(&target),
+                Utc::now(),
+            );
+        } else if let Some(ref err_msg) = running_error {
+            let mut m = Map::new();
+            m.insert("error".to_string(), Value::String(err_msg.clone()));
+            self.record_diag("running_process_lookup_failed", m, true, Some(err_msg));
+        }
+
+        // Compute active selection
+        let mut matched_game: Option<DiscoveredGame> = None;
+        let selection: PollingSelection = if !self.detection_enabled {
+            PollingSelection {
+                target_rate: self.settings.inactive_polling_rate,
+                matched_process: None,
+                matched_process_info: None,
+                matched_rule: None,
+                matched_detection_mode: None,
+                source: SelectionSource::Inactive,
+                turbo_mode_ambiguous: false,
+            }
+        } else {
+            if needs_running && running_processes.is_none() {
+                let required_for_match = active_entries
+                    .iter()
+                    .any(|e| rule_needs_running_processes(e, self.settings.detection_mode));
+                if required_for_match {
+                    let msg = running_error
+                        .unwrap_or_else(|| "Running process lookup failed".to_string());
+                    self.handle_polling_error(&msg);
+                    return;
+                }
+            }
+
+            let configured = select_configured_polling_rate(
+                &active_entries,
+                &MatchOptions {
+                    foreground_process: foreground_process.as_ref(),
+                    running_processes: running_processes.as_deref().unwrap_or(&[]),
+                    default_detection_mode: self.settings.detection_mode,
+                    inactive_polling_rate: self.settings.inactive_polling_rate,
+                    default_game_polling_rate: self.settings.default_game_polling_rate,
+                },
+            );
+            if configured.matched_rule.is_some() {
+                configured
+            } else if let Some(fg_exe) = foreground_process
+                .as_ref()
+                .and_then(|p| p.executable_path.as_deref())
+            {
+                let libs = self
+                    .shared
+                    .libraries
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                if let Some(game) = game_for_executable(fg_exe, &libs) {
+                    if !is_game_hidden(
+                        Some(&game.id),
+                        Some(&game.game_root),
+                        Some(&game.executable_path),
+                        &cfg.game_metadata,
+                    ) {
+                        matched_game = Some(game.clone());
+                        PollingSelection {
+                            target_rate: self.settings.default_game_polling_rate,
+                            matched_process: foreground_process
+                                .as_ref()
+                                .map(|p| p.process_name.clone()),
+                            matched_process_info: foreground_process.clone(),
+                            matched_rule: None,
+                            matched_detection_mode: Some(DetectionMode::Foreground),
+                            source: SelectionSource::Library,
+                            turbo_mode_ambiguous: false,
+                        }
+                    } else {
+                        configured
+                    }
+                } else {
+                    configured
+                }
+            } else {
+                configured
+            }
+        };
+
+        let requested_target = selection.target_rate;
+        self.runtime.enabled = self.detection_enabled;
+        self.runtime.process_name = foreground_process.as_ref().map(|p| p.process_name.clone());
+        self.runtime.executable_path = foreground_process
+            .as_ref()
+            .and_then(|p| p.executable_path.clone());
+        self.runtime.matched_process = selection.matched_process.clone();
+        self.runtime.matched_process_name = selection
+            .matched_process_info
+            .as_ref()
+            .map(|p| p.process_name.clone())
+            .or_else(|| matched_game.as_ref().map(|g| g.process_name.clone()));
+        self.runtime.matched_executable_path = selection
+            .matched_process_info
+            .as_ref()
+            .and_then(|p| p.executable_path.clone())
+            .or_else(|| matched_game.as_ref().map(|g| g.executable_path.clone()));
+        self.runtime.source = selection.source;
+        self.runtime.detection_mode = selection.matched_detection_mode;
+        self.runtime.requested_target = requested_target;
+        self.runtime.target_rate = requested_target;
+        self.runtime.game_id = matched_game.as_ref().map(|g| g.id.clone());
+        self.runtime.game_name = matched_game.as_ref().map(|g| g.name.clone());
+        self.runtime.provider = matched_game.as_ref().map(|g| g.provider.clone());
+        self.runtime.turbo_mode_ambiguous = selection.turbo_mode_ambiguous;
+        self.runtime.error = None;
+
+        // Give deferred updater a chance to prompt if we transitioned out of a game
+        let rt_source = self.runtime.source;
+        let current_ver = self.shared.app_display_version.clone();
+        let shared_for_notify = Arc::clone(&self.shared);
+        self.update_coordinator.runtime_changed(rt_source, |rel| {
+            shared_for_notify.push_ui_notification(UiNotification::ShowUpdatePrompt {
+                release: rel.clone(),
+                current_version: current_ver.clone(),
+            });
+            true
+        });
+
+        // Diagnostic `detection_selection` event
+        {
+            let mut m = Map::new();
+            m.insert(
+                "detectionEnabled".into(),
+                Value::Bool(self.detection_enabled),
+            );
+            m.insert(
+                "defaultMode".into(),
+                Value::String(if self.detection_enabled {
+                    self.settings.detection_mode.as_str().to_string()
+                } else {
+                    "disabled".to_string()
+                }),
+            );
+            if let Some(mode) = selection.matched_detection_mode {
+                m.insert(
+                    "matchedMode".into(),
+                    Value::String(mode.as_str().to_string()),
+                );
+            }
+            m.insert(
+                "source".into(),
+                Value::String(selection.source.as_str().to_string()),
+            );
+            if let Some(ref fg) = foreground_process {
+                let desc = match &fg.executable_path {
+                    Some(p) => format!("{} ({p})", fg.process_name),
+                    None => fg.process_name.clone(),
+                };
+                m.insert("foregroundProcess".into(), Value::String(desc));
+            }
+            if let Some(ref rm) = logging_matched {
+                m.insert("runningMatchedProcess".into(), Value::String(rm.clone()));
+            }
+            m.insert(
+                "selectedProcess".into(),
+                Value::String(
+                    selection
+                        .matched_process
+                        .clone()
+                        .unwrap_or_else(|| "inactive".to_string()),
+                ),
+            );
+            m.insert("requestedTarget".into(), Value::from(requested_target));
+            if let Some(ref g) = matched_game {
+                m.insert("game".into(), Value::String(g.name.clone()));
+            }
+            m.insert(
+                "turboModeAmbiguous".into(),
+                Value::Bool(selection.turbo_mode_ambiguous),
+            );
+            let key = format!(
+                "{}|{}|{}|{}|{}|{}|{}",
+                if self.detection_enabled {
+                    self.settings.detection_mode.as_str()
+                } else {
+                    "disabled"
+                },
+                selection
+                    .matched_detection_mode
+                    .map(|dm| dm.as_str())
+                    .unwrap_or("none"),
+                selection.source.as_str(),
+                selection.matched_process.as_deref().unwrap_or("inactive"),
+                selection
+                    .matched_process_info
+                    .as_ref()
+                    .and_then(|p| p.executable_path.as_deref())
+                    .unwrap_or("path unavailable"),
+                selection.turbo_mode_ambiguous,
+                requested_target
+            );
+            self.record_diag("detection_selection", m, false, Some(&key));
+        }
+
+        let manage_turbo = self.turbo_automation_used || cfg.entries.iter().any(|e| e.turbo_mode);
+        if !self.detection_enabled {
+            self.runtime.battery_percent = None;
+            self.runtime.charging = None;
+            self.runtime.battery_error = None;
+            self.telemetry_reader.reset();
+        }
+        if !self.detection_enabled && !manage_turbo {
+            self.idle_policy.reset();
+            self.runtime.current_rate = None;
+            self.runtime.backend = None;
+            self.runtime.device_name = None;
+            self.runtime.connection = None;
+            self.runtime.turbo_supported = false;
+            self.runtime.turbo_mode = None;
+            let mut m = Map::new();
+            m.insert("access".into(), Value::Bool(false));
+            m.insert("reason".into(), Value::String("disabled".to_string()));
+            m.insert("requestedTarget".into(), Value::from(requested_target));
+            self.record_diag("usb_access_decision", m, true, None);
+            self.publish_runtime_to_ui();
+            return;
+        }
+
+        // Hardware discovery & backend selection
+        let usb_devices = match list_usb_devices_native() {
+            Ok(d) => d,
+            Err(err) => {
+                self.handle_polling_error(&err.to_string());
+                return;
+            }
+        };
+
+        let hid_platform = crate::hardware::win_hid::native_hid_platform();
+        static USB_PROVIDER: NusbRazerUsbProvider = NusbRazerUsbProvider;
+        let cl_cache = Arc::clone(&self.crazylight_cache);
+        let err_logger_clone = self.shared.error_logger.clone();
+        let mut diag_events: Vec<(String, Map<String, Value>)> = Vec::new();
+
+        let backend_sel = select_preferred_mouse_backend(
+            &usb_devices,
+            Arc::clone(&self.activity_tracker),
+            |pref_pid, pref_serial| {
+                let razer =
+                    RazerBackend::new(hid_platform, Some(&USB_PROVIDER), pref_pid, pref_serial);
+                Ok(Box::new(razer))
+            },
+            |pref_pid, pref_serial, allow_writes| {
+                let err_logger = err_logger_clone.clone();
+                let pulsar = PulsarCrazyLightBackend::new(
+                    hid_platform,
+                    Arc::clone(&cl_cache),
+                    Some(pref_pid),
+                    pref_serial,
+                    allow_writes,
+                )?
+                .with_logger(move |msg, is_err| err_logger.log(msg, is_err));
+                Ok(Box::new(pulsar))
+            },
+            |event, details| {
+                diag_events.push((event.to_string(), details));
+            },
+        );
+        for (ev, det) in diag_events {
+            self.record_diag(&ev, det, true, None);
+        }
+
+        let mut selection_res = match backend_sel {
+            Ok(s) => s,
+            Err(err) => {
+                self.handle_polling_error(&err.to_string());
+                return;
+            }
+        };
+
+        if !self.detection_enabled && selection_res.backend.id() != "pulsar-x2-crazylight" {
+            self.publish_runtime_to_ui();
+            return;
+        }
+
+        let (conn_gen, last_input, monitor_ready) = self
+            .activity_tracker
+            .lock()
+            .map(|t| {
+                (
+                    t.get_connection_generation(),
+                    t.get_last_activity(Some(&selection_res.selected_mouse)),
+                    t.is_monitoring_ready(),
+                )
+            })
+            .unwrap_or((0, 0, false));
+
+        let full_conn_token = selection_res
+            .connection_token
+            .as_deref()
+            .map(|tok| format!("{tok}:{conn_gen}"));
+        let turbo_target = desired_turbo_target(&selection, self.detection_enabled);
+        let selection_key = serde_json::json!([
+            selection.matched_process,
+            selection.source.as_str(),
+            selection.matched_detection_mode.map(|m| m.as_str()),
+            selection.turbo_mode_ambiguous,
+        ])
+        .to_string();
+
+        let idle_decision = self.idle_policy.decide(&IdleCheckInput {
+            mouse: Some(&selection_res.selected_mouse),
+            connection_token: full_conn_token.as_deref(),
+            last_input_ms: last_input,
+            monitor_ready,
+            target_rate: requested_target,
+            turbo_target,
+            enabled: self.detection_enabled,
+            selection_key: &selection_key,
+            now_ms: now_mono,
+        });
+
+        if idle_decision.pause {
+            self.runtime.queries_paused = true;
+            let cached_rate = self.runtime.current_rate;
+            let active =
+                selection.matched_process.is_some() && cached_rate == Some(requested_target);
+            if idle_decision.entered_idle {
+                close_all_native_hid_output_handles();
+                let mut m = Map::new();
+                m.insert("idleAgeMs".into(), Value::from(idle_decision.idle_age_ms));
+                if let Some(r) = cached_rate {
+                    m.insert("lastVerifiedRate".into(), Value::from(r));
+                }
+                self.record_diag("mouse_queries_paused", m, false, None);
+            }
+            let idle_key = format!(
+                "idle:{}:{:?}:{:?}:{:?}",
+                active,
+                self.runtime.connection,
+                self.runtime.battery_percent,
+                self.runtime.charging
+            );
+            if idle_decision.entered_idle || self.last_tray_key != idle_key {
+                let rate_for_icon = cached_rate.unwrap_or(self.settings.inactive_polling_rate);
+                let icon_name = get_polling_rate_icon_name(rate_for_icon, active);
+                let tip = match cached_rate {
+                    Some(r) => {
+                        format!("Mouse idle; configuration checks paused; last verified {r} Hz")
+                    }
+                    None => "Mouse idle; configuration checks paused".to_string(),
+                };
+                self.push_tray(&icon_name, &tip);
+                self.last_tray_key = idle_key;
+            }
+            self.publish_runtime_to_ui();
+            return;
+        }
+
+        if idle_decision.skip_verification {
+            self.last_verified_wireless_crazylight = true;
+            if !self.telemetry_reader.is_due(now_epoch) {
+                return;
+            }
+            let battery_res = (|| -> Result<(), String> {
+                selection_res
+                    .backend
+                    .discover()
+                    .map_err(|e| e.to_string())?;
+                selection_res.backend.open().map_err(|e| e.to_string())?;
+                let before = (self.runtime.battery_percent, self.runtime.charging);
+                let tel = self
+                    .telemetry_reader
+                    .read(selection_res.backend.as_mut(), now_epoch);
+                self.runtime.battery_percent = tel.battery_percent;
+                self.runtime.charging = tel.charging;
+                self.runtime.battery_error = tel.battery_error;
+                if (self.runtime.battery_percent, self.runtime.charging) != before {
+                    if let Some((icon_name, tip)) = self.verified_tray.clone() {
+                        self.push_tray(&icon_name, &tip);
+                    }
+                }
+                Ok(())
+            })();
+            selection_res.backend.close();
+            if let Err(err) = battery_res {
+                self.handle_polling_error(&err);
+            } else {
+                self.publish_runtime_to_ui();
+            }
+            return;
+        }
+
+        if idle_decision.resumed {
+            let mut m = Map::new();
+            m.insert("requestedTarget".into(), Value::from(requested_target));
+            self.record_diag("mouse_queries_resumed", m, false, None);
+        }
+
+        self.verified_tray = None;
+
+        let check_res: Result<(), String> = (|| {
+            selection_res
+                .backend
+                .discover()
+                .map_err(|e| e.to_string())?;
+            selection_res.backend.open().map_err(|e| e.to_string())?;
+
+            self.runtime.backend = Some(selection_res.backend.id().to_string());
+            self.runtime.device_name = selection_res
+                .backend
+                .device_info()
+                .product_name
+                .clone()
+                .or_else(|| selection_res.backend.name().map(ToString::to_string));
+
+            let new_conn = selection_res.backend.connection();
+            if self.runtime.connection != new_conn {
+                self.runtime.battery_percent = None;
+                self.runtime.charging = None;
+                self.runtime.battery_error = None;
+            }
+            self.runtime.connection = new_conn;
+            self.runtime.turbo_supported = false;
+            self.runtime.turbo_mode = None;
+            self.runtime.turbo_error = None;
+
+            let settings_open = self.shared.settings_window_open.load(Ordering::Relaxed);
+            if supports_turbo_mode(selection_res.backend.as_ref())
+                && (manage_turbo || settings_open)
+            {
+                let turbo_res = if manage_turbo {
+                    self.turbo_automation_used = true;
+                    apply_turbo_mode(
+                        selection_res.backend.as_mut(),
+                        &selection,
+                        self.detection_enabled,
+                    )
+                } else {
+                    selection_res.backend.get_turbo_mode().map(Some)
+                };
+                match turbo_res {
+                    Ok(state) => {
+                        self.runtime.turbo_mode = state;
+                        self.runtime.turbo_supported = true;
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.runtime.turbo_supported = false;
+                        self.runtime.turbo_mode = None;
+                        self.runtime.turbo_error = Some(msg.clone());
+                        let mut m = Map::new();
+                        m.insert("error".into(), Value::String(msg));
+                        self.record_diag("turbo_mode_error", m, false, None);
+                    }
+                }
+            }
+
+            if !self.detection_enabled {
+                if self.runtime.turbo_mode == Some(false) {
+                    self.idle_policy.mark_verified(idle_decision.signature);
+                }
+                return Ok(());
+            }
+
+            let mut polling_rate = selection_res
+                .backend
+                .get_polling_rate()
+                .map_err(|e| e.to_string())?;
+            let status_only = !selection_res.backend.can_write();
+            let resolved = if status_only {
+                crate::config::rates::ResolvedPollingRate {
+                    rate: Some(polling_rate),
+                    supported: true,
+                    warning: None,
+                }
+            } else {
+                resolve_supported_polling_rate(
+                    requested_target,
+                    selection_res.backend.is_8k_compatible(),
+                )
+            };
+            let Some(target_rate) = resolved.rate else {
+                return Err(resolved
+                    .warning
+                    .unwrap_or_else(|| format!("Invalid polling rate: {requested_target}")));
+            };
+            if let Some(ref warn_msg) = resolved.warning {
+                if self.last_rate_warning.as_deref() != Some(warn_msg.as_str()) {
+                    self.shared.error_logger.log(warn_msg, true);
+                }
+            }
+            self.last_rate_warning = resolved.warning;
+
+            self.runtime.target_rate = target_rate;
+            self.runtime.current_rate = Some(polling_rate);
+
+            let matched_text = if let Some(ref proc_name) = selection.matched_process {
+                if let Some(ref game) = matched_game {
+                    format!("game {}", game.name)
+                } else {
+                    format!("matched {proc_name}")
+                }
+            } else {
+                "inactive".to_string()
+            };
+            let mode_text = selection
+                .matched_detection_mode
+                .map(|m| m.label())
+                .unwrap_or_else(|| {
+                    if self.detection_enabled {
+                        self.settings.detection_mode.label()
+                    } else {
+                        "detection disabled"
+                    }
+                });
+
+            {
+                let mut m = Map::new();
+                m.insert("firstRun".into(), Value::Bool(first_run));
+                m.insert(
+                    "detectionEnabled".into(),
+                    Value::Bool(self.detection_enabled),
+                );
+                m.insert("currentRate".into(), Value::from(polling_rate));
+                m.insert("targetRate".into(), Value::from(target_rate));
+                m.insert("requestedTarget".into(), Value::from(requested_target));
+                m.insert(
+                    "backend".into(),
+                    Value::String(selection_res.backend.id().to_string()),
+                );
+                self.record_diag("polling_check", m, true, None);
+            }
+
+            if first_run {
+                let active = selection.matched_process.is_some() && polling_rate == target_rate;
+                let icon_name = get_polling_rate_icon_name(polling_rate, active);
+                let tip = format!(
+                    "Current {polling_rate} Hz; target {target_rate} Hz; {mode_text}; {matched_text}"
+                );
+                self.push_tray(&icon_name, &tip);
+            }
+
+            if !status_only && target_rate != polling_rate {
+                {
+                    let mut m = Map::new();
+                    m.insert("from".into(), Value::from(polling_rate));
+                    m.insert("to".into(), Value::from(target_rate));
+                    m.insert(
+                        "matchedProcess".into(),
+                        Value::String(
+                            selection
+                                .matched_process
+                                .clone()
+                                .unwrap_or_else(|| "inactive".to_string()),
+                        ),
+                    );
+                    m.insert(
+                        "backend".into(),
+                        Value::String(selection_res.backend.id().to_string()),
+                    );
+                    self.record_diag("polling_rate_change_requested", m, false, None);
+                }
+
+                polling_rate = selection_res
+                    .backend
+                    .set_polling_rate(target_rate)
+                    .map_err(|e| e.to_string())?;
+                self.runtime.current_rate = Some(polling_rate);
+
+                {
+                    let mut m = Map::new();
+                    m.insert("currentRate".into(), Value::from(polling_rate));
+                    m.insert("targetRate".into(), Value::from(target_rate));
+                    m.insert(
+                        "backend".into(),
+                        Value::String(selection_res.backend.id().to_string()),
+                    );
+                    self.record_diag("polling_rate_change_result", m, false, None);
+                }
+            }
+
+            let tel = self
+                .telemetry_reader
+                .read(selection_res.backend.as_mut(), now_epoch);
+            self.runtime.battery_percent = tel.battery_percent;
+            self.runtime.charging = tel.charging;
+            self.runtime.battery_error = tel.battery_error;
+
+            if polling_rate == target_rate
+                && (!manage_turbo || self.runtime.turbo_mode == Some(turbo_target))
+            {
+                self.idle_policy.mark_verified(idle_decision.signature);
+                if selection_res.selected_mouse.product_id == CRAZYLIGHT_WIRELESS_PID {
+                    self.last_verified_wireless_crazylight = true;
+                }
+            }
+
+            if self.runtime.device_name.is_none() {
+                self.runtime.battery_percent = None;
+                self.runtime.charging = None;
+            }
+
+            let is_active =
+                !status_only && selection.matched_process.is_some() && polling_rate == target_rate;
+            let tray_key = format!(
+                "{polling_rate}:{is_active}:{:?}:{:?}:{:?}:{}:{}",
+                self.runtime.connection,
+                self.runtime.battery_percent,
+                self.runtime.charging,
+                self.runtime.turbo_mode_ambiguous,
+                self.runtime.queries_paused
+            );
+            let verified_icon = get_polling_rate_icon_name(polling_rate, is_active);
+            let verified_tip = if status_only {
+                format!("Current {polling_rate} Hz; automatic switching unavailable while wired")
+            } else {
+                format!(
+                    "Current {polling_rate} Hz; target {target_rate} Hz; {mode_text}; {matched_text}"
+                )
+            };
+
+            if self.last_tray_key != tray_key {
+                if polling_rate != target_rate {
+                    let fail_tip = format!(
+                        "Failed to set target {target_rate} Hz; current {polling_rate} Hz; {mode_text}; {matched_text}"
+                    );
+                    self.push_tray("loading.png", &fail_tip);
+                    self.last_tray_key.clear();
+                } else {
+                    self.push_tray(&verified_icon, &verified_tip);
+                    self.last_tray_key = tray_key;
+                }
+            }
+            self.verified_tray = if polling_rate == target_rate {
+                Some((verified_icon, verified_tip))
+            } else {
+                None
+            };
+
+            self.last_polling_error = None;
+            self.runtime.error = None;
+            Ok(())
+        })();
+
+        selection_res.backend.close();
+
+        if let Err(err_msg) = check_res {
+            self.handle_polling_error(&err_msg);
+        } else {
+            self.publish_runtime_to_ui();
+        }
+    }
+
+    fn handle_polling_error(&mut self, error_message: &str) {
+        self.idle_policy.reset();
+        self.verified_tray = None;
+        self.last_tray_key.clear();
+        self.runtime.queries_paused = false;
+        self.runtime.error = Some(error_message.to_string());
+        self.runtime.device_name = None;
+        self.runtime.connection = None;
+        self.runtime.battery_percent = None;
+        self.runtime.charging = None;
+        self.runtime.battery_error = None;
+        self.runtime.turbo_supported = false;
+        self.runtime.turbo_mode = None;
+        self.telemetry_reader.reset();
+
+        if self.last_polling_error.as_deref() != Some(error_message) {
+            let mut m = Map::new();
+            m.insert("error".into(), Value::String(error_message.to_string()));
+            self.record_diag("polling_check_error", m, false, None);
+            self.push_tray(
+                "loading.png",
+                &format!("Razer Auto Polling Rate error: {error_message}"),
+            );
+            self.shared.error_logger.log(error_message, true);
+            self.last_polling_error = Some(error_message.to_string());
+        }
+        self.publish_runtime_to_ui();
+    }
+
+    fn handle_save_settings(&mut self, revision: u64, payload: SettingsSavePayload) {
+        let mut settings = payload.settings.clone();
+        if settings.inactive_polling_rate > 1000
+            || parse_polling_rate(&settings.inactive_polling_rate.to_string()).is_none()
+        {
+            self.shared
+                .settings_bridge
+                .push(SettingsBackendUpdate::SaveCompleted {
+                    revision,
+                    result: SettingsSaveResult {
+                        ok: false,
+                        payload: None,
+                        warnings: vec![
+                            "Inactive polling rate must be 125, 250, 500, or 1000 Hz.".to_string()
+                        ],
+                    },
+                });
+            self.shared.invalidate_settings_window();
+            return;
+        }
+        settings.polling_check_interval_ms =
+            crate::config::app_config::clamp_polling_check_interval_ms(
+                settings.polling_check_interval_ms,
+            );
+
+        let entries = match build_editor_config_entries(&payload.rules) {
+            Ok(e) => e,
+            Err(warnings) => {
+                self.shared
+                    .settings_bridge
+                    .push(SettingsBackendUpdate::SaveCompleted {
+                        revision,
+                        result: SettingsSaveResult {
+                            ok: false,
+                            payload: None,
+                            warnings,
+                        },
+                    });
+                self.shared.invalidate_settings_window();
+                return;
+            }
+        };
+
+        let game_folders: Vec<String> = payload
+            .game_folders
+            .into_iter()
+            .map(|f| f.trim().to_string())
+            .filter(|f| !f.is_empty())
+            .collect();
+        let game_metadata = normalize_game_metadata(&payload.game_metadata);
+        let autostart_changed = settings.autostart != self.settings.autostart;
+
+        if let Err(err) = write_app_config(
+            &self.shared.paths.config_ini,
+            &settings,
+            &entries,
+            &game_folders,
+            &game_metadata,
+        ) {
+            self.shared
+                .settings_bridge
+                .push(SettingsBackendUpdate::SaveCompleted {
+                    revision,
+                    result: SettingsSaveResult {
+                        ok: false,
+                        payload: None,
+                        warnings: vec![err.to_string()],
+                    },
+                });
+            self.shared.invalidate_settings_window();
+            return;
+        }
+
+        self.settings = settings.clone();
+        self.sync_libraries(&settings, &game_folders, true);
+
+        if self.updates_enabled_env && settings.automatic_update_checks {
+            if self.next_auto_update_check.is_none() {
+                self.next_auto_update_check = Some(Instant::now() + UPDATE_STARTUP_DELAY);
+            }
+        } else {
+            self.next_auto_update_check = None;
+        }
+
+        if autostart_changed && !is_isolated_user_data_override() {
+            if let Ok(exe) = std::env::current_exe() {
+                match apply_autostart(settings.autostart, &exe) {
+                    Ok(()) => self.shared.error_logger.log(
+                        if settings.autostart {
+                            "enabled autostart"
+                        } else {
+                            "disabled autostart"
+                        },
+                        false,
+                    ),
+                    Err(e) => self
+                        .shared
+                        .error_logger
+                        .log(&format!("autostart update failed: {e}"), true),
+                }
+            }
+        }
+
+        let normalized_payload = SettingsSavePayload {
+            settings,
+            rules: entries.iter().map(EditorRule::from_entry).collect(),
+            game_folders,
+            game_metadata,
+        };
+        self.shared
+            .settings_bridge
+            .push(SettingsBackendUpdate::SaveCompleted {
+                revision,
+                result: SettingsSaveResult {
+                    ok: true,
+                    payload: Some(normalized_payload),
+                    warnings: Vec::new(),
+                },
+            });
+        self.shared.invalidate_settings_window();
+        self.run_guarded_check(false);
+    }
+
+    fn handle_rescan_libraries(&mut self) {
+        let cfg = read_app_config(&self.shared.paths.config_ini);
+        let env = DiscoveryEnv::from_system();
+        let libs = discover_game_libraries(
+            &cfg.game_folders,
+            cfg.settings.auto_detect_games,
+            &env,
+            &RealLibraryFs,
+        );
+        let scanned = scan_library_games(&libs, &RealLibraryFs);
+        let cards = build_game_cards(
+            &scanned,
+            &cfg.entries,
+            &cfg.game_metadata,
+            &get_executable_icon_rgba,
+        );
+        if let Ok(mut g) = self.shared.libraries.lock() {
+            *g = libs.clone();
+        }
+        if let Ok(mut g) = self.shared.scanned_games.lock() {
+            *g = scanned;
+        }
+        self.shared
+            .settings_bridge
+            .push(SettingsBackendUpdate::RescanCompleted {
+                libraries: libs,
+                games: cards,
+            });
+        self.shared.invalidate_settings_window();
+    }
+
+    fn handle_pick_window(&mut self, proc_info: ProcessInfo) {
+        let target = proc_info
+            .executable_path
+            .clone()
+            .unwrap_or_else(|| proc_info.process_name.clone());
+        let cfg = read_app_config(&self.shared.paths.config_ini);
+        self.settings = cfg.settings.clone();
+        let rate = self.settings.default_game_polling_rate;
+        let line = format!("{} {rate}", format_rule_target(&target));
+        let parsed = parse_process_config(&line);
+        if let Some(new_entry) = parsed.entries.into_iter().next() {
+            let mut entries = cfg.entries;
+            if let Some(idx) = entries
+                .iter()
+                .position(|e| is_same_rule_target(e, &new_entry))
+            {
+                entries[idx] = new_entry;
+            } else {
+                entries.push(new_entry);
+            }
+            if let Err(err) = write_app_config(
+                &self.shared.paths.config_ini,
+                &self.settings,
+                &entries,
+                &cfg.game_folders,
+                &cfg.game_metadata,
+            ) {
+                self.shared
+                    .error_logger
+                    .log(&format!("Pick Window save failed: {err}"), true);
+                self.push_tray("loading.png", &format!("Pick Window failed: {err}"));
+            } else {
+                self.push_tray("loading.png", &format!("Added {target} at {rate} Hz"));
+                self.run_guarded_check(false);
+            }
+        }
+    }
+
+    fn handle_check_updates(&mut self, manual: bool) {
+        if !self.updates_enabled_env || self.update_operation != UpdateOperation::Idle {
+            return;
+        }
+        if manual {
+            self.update_operation = UpdateOperation::Checking;
+            let menu = self.current_menu_state();
+            if let Ok(mut m) = self.shared.tray_menu_state.lock() {
+                *m = menu;
+            }
+        }
+
+        let now = epoch_ms();
+        let rt_source = self.runtime.source;
+        let shared = Arc::clone(&self.shared);
+        let current_ver = self.shared.app_display_version.clone();
+
+        let check_res = self.update_coordinator.check(
+            now,
+            manual,
+            !manual,
+            rt_source,
+            || fetch_json::<ReleaseInfo>(UPDATE_API_URL).map_err(|e| e.to_string()),
+            |ts| {
+                if let Ok(mut s) = shared.store.lock() {
+                    let _ = s.set("updates.lastCheckedAt", &ts);
+                }
+            },
+            |pending| {
+                if let Ok(mut s) = shared.store.lock() {
+                    match pending {
+                        Some(rel) => {
+                            let _ = s.set("updates.pendingRelease", rel);
+                        }
+                        None => {
+                            let _ = s.delete("updates.pendingRelease");
+                        }
+                    }
+                }
+            },
+            |rel| {
+                shared.push_ui_notification(UiNotification::ShowUpdatePrompt {
+                    release: rel.clone(),
+                    current_version: current_ver.clone(),
+                });
+                true
+            },
+        );
+
+        if manual {
+            self.update_operation = UpdateOperation::Idle;
+            let menu = self.current_menu_state();
+            if let Ok(mut m) = self.shared.tray_menu_state.lock() {
+                *m = menu;
+            }
+        }
+
+        match check_res {
+            Ok(UpdateCheckOutcome::Available(_)) if manual => {
+                let current_ver2 = self.shared.app_display_version.clone();
+                let shared2 = Arc::clone(&self.shared);
+                self.update_coordinator
+                    .notify_pending(rt_source, true, |rel| {
+                        shared2.push_ui_notification(UiNotification::ShowUpdatePrompt {
+                            release: rel.clone(),
+                            current_version: current_ver2.clone(),
+                        });
+                        true
+                    });
+            }
+            Ok(UpdateCheckOutcome::Current) if manual && !is_game_active(rt_source) => {
+                self.shared
+                    .push_ui_notification(UiNotification::ShowMessageBox {
+                        title: "Razer Auto Polling Rate Update".to_string(),
+                        message: format!(
+                            "You are up to date.\n\nVersion {}",
+                            self.shared.app_display_version
+                        ),
+                        is_error: false,
+                    });
+            }
+            Err(err) => {
+                self.shared.error_logger.log(
+                    &format!(
+                        "{} update check failed: {err}",
+                        if manual { "manual" } else { "automatic" }
+                    ),
+                    true,
+                );
+                if manual && !is_game_active(rt_source) {
+                    self.shared
+                        .push_ui_notification(UiNotification::ShowMessageBox {
+                            title: "Update Check Failed".to_string(),
+                            message: format!("Could not check for updates.\n\n{err}"),
+                            is_error: true,
+                        });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_install_update(&mut self, release: ReleaseInfo) -> bool {
+        if is_game_active(self.runtime.source) {
+            return false;
+        }
+        let Ok(current_exe) = std::env::current_exe() else {
+            return false;
+        };
+        let install_kind = detect_install_kind(&current_exe);
+        let asset = match install_kind {
+            InstallKind::InnoSetup | InstallKind::LegacySquirrel => select_setup_asset(&release),
+            InstallKind::PortableOrScoop => select_full_package_asset(&release),
+        };
+        let Some(asset) = asset.cloned() else {
+            let msg = format!(
+                "Release {} does not contain the required Windows update package",
+                release.tag_name
+            );
+            self.shared.error_logger.log(&msg, true);
+            self.shared
+                .push_ui_notification(UiNotification::ShowMessageBox {
+                    title: "Update Failed".to_string(),
+                    message: format!(
+                        "Razer Auto Polling Rate could not install the update.\n\n{msg}"
+                    ),
+                    is_error: true,
+                });
+            return false;
+        };
+
+        self.update_operation = UpdateOperation::Downloading;
+        if let Ok(mut st) = self.shared.update_progress_state.lock() {
+            *st = UpdateProgressState {
+                version: release.tag_name.clone(),
+                status: "Preparing download…".to_string(),
+                detail: String::new(),
+                fraction: Some(0.0),
+            };
+        }
+        self.shared
+            .push_ui_notification(UiNotification::ShowUpdateProgress {
+                version: release.tag_name.clone(),
+            });
+
+        let update_dir = std::env::temp_dir()
+            .join("RazerAutoPollingRate")
+            .join("updates")
+            .join(&release.tag_name);
+        let _ = std::fs::remove_dir_all(&update_dir);
+        if let Err(err) = std::fs::create_dir_all(&update_dir) {
+            self.fail_update(&err.to_string());
+            return false;
+        }
+        let pkg_path = update_dir.join(&asset.name);
+
+        let mut last_ui_update = Instant::now() - Duration::from_secs(1);
+        let progress_arc = Arc::clone(&self.shared.update_progress_state);
+        let shared_prog = Arc::clone(&self.shared);
+        let dl_res = download_file(&asset.browser_download_url, &pkg_path, asset.size, |prog| {
+            let is_edge = prog.downloaded_bytes == 0 || prog.fraction == Some(1.0);
+            if !is_edge && last_ui_update.elapsed() < Duration::from_millis(100) {
+                return;
+            }
+            last_ui_update = Instant::now();
+            let detail = match prog.total_bytes {
+                Some(tot) if tot > 0 => format!(
+                    "{} of {}",
+                    format_byte_count(prog.downloaded_bytes),
+                    format_byte_count(tot)
+                ),
+                _ => String::new(),
+            };
+            if let Ok(mut st) = progress_arc.lock() {
+                st.status = "Downloading update…".to_string();
+                st.detail = detail;
+                st.fraction = prog.fraction;
+            }
+            shared_prog.invalidate_progress_window();
+        });
+        if let Err(err) = dl_res {
+            self.fail_update(&err.to_string());
+            return false;
+        }
+
+        if let Ok(mut st) = self.shared.update_progress_state.lock() {
+            st.status = "Verifying update…".to_string();
+            st.fraction = Some(1.0);
+        }
+        self.shared.invalidate_progress_window();
+
+        let Some(digest) = asset.digest.as_deref() else {
+            let _ = std::fs::remove_file(&pkg_path);
+            self.fail_update("GitHub did not provide a SHA256 digest for the update package");
+            return false;
+        };
+        if !verify_file_digest(&pkg_path, digest) {
+            let _ = std::fs::remove_file(&pkg_path);
+            self.fail_update("Downloaded update failed SHA256 verification");
+            return false;
+        }
+
+        self.update_operation = UpdateOperation::Installing;
+        let parent_pid = std::process::id();
+        let updater_log = update_dir.join("updater.log");
+
+        let helper_args: Vec<String> = match install_kind {
+            InstallKind::InnoSetup | InstallKind::LegacySquirrel => {
+                if let Ok(mut st) = self.shared.update_progress_state.lock() {
+                    st.status = "Starting installer…".to_string();
+                }
+                self.shared.invalidate_progress_window();
+                vec![
+                    "--apply-installer-update".to_string(),
+                    "--parent-pid".to_string(),
+                    parent_pid.to_string(),
+                    "--installer-path".to_string(),
+                    pkg_path.to_string_lossy().to_string(),
+                    "--relaunch-exe".to_string(),
+                    current_exe.to_string_lossy().to_string(),
+                    "--log-file".to_string(),
+                    updater_log.to_string_lossy().to_string(),
+                ]
+            }
+            InstallKind::PortableOrScoop => {
+                let install_dir = match current_exe.parent() {
+                    Some(d) => d.to_path_buf(),
+                    None => {
+                        self.fail_update("Unable to determine install directory");
+                        return false;
+                    }
+                };
+                if let Err(err) = verify_install_directory_writable(&install_dir) {
+                    self.fail_update(&format!("Install directory is not writable: {err}"));
+                    return false;
+                }
+                if let Ok(mut st) = self.shared.update_progress_state.lock() {
+                    st.status = "Preparing update…".to_string();
+                }
+                self.shared.invalidate_progress_window();
+
+                let exe_name = current_exe
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("razerautopollingrate.exe");
+                let staged_dir = match stage_update_package(
+                    &pkg_path,
+                    &update_dir,
+                    &release.tag_name,
+                    exe_name,
+                    true,
+                ) {
+                    Ok(dir) => dir,
+                    Err(err) => {
+                        self.fail_update(&err.to_string());
+                        return false;
+                    }
+                };
+
+                if let Ok(mut st) = self.shared.update_progress_state.lock() {
+                    st.status = "Restarting to apply update…".to_string();
+                }
+                self.shared.invalidate_progress_window();
+
+                vec![
+                    "--apply-in-place-update".to_string(),
+                    "--parent-pid".to_string(),
+                    parent_pid.to_string(),
+                    "--staged-dir".to_string(),
+                    staged_dir.to_string_lossy().to_string(),
+                    "--install-dir".to_string(),
+                    install_dir.to_string_lossy().to_string(),
+                    "--target-exe".to_string(),
+                    current_exe.to_string_lossy().to_string(),
+                    "--log-file".to_string(),
+                    updater_log.to_string_lossy().to_string(),
+                ]
+            }
+        };
+
+        let pending_cl = PendingChangelog {
+            tag_name: release.tag_name.clone(),
+            body: release.body.clone().unwrap_or_default(),
+        };
+        if let Ok(mut s) = self.shared.store.lock() {
+            let _ = s.set("updates.pendingChangelog", &pending_cl);
+        }
+
+        close_all_native_hid_output_handles();
+        if let Err(err) = launch_detached_native_updater(&current_exe, &update_dir, &helper_args) {
+            if let Ok(mut s) = self.shared.store.lock() {
+                let _ = s.delete("updates.pendingChangelog");
+            }
+            self.fail_update(&err.to_string());
+            return false;
+        }
+
+        // Destroy non-closable progress window BEFORE quitting!
+        self.shared
+            .push_ui_notification(UiNotification::CloseUpdateProgress);
+        self.shared.push_ui_notification(UiNotification::QuitApp);
+        true
+    }
+
+    fn fail_update(&mut self, error_msg: &str) {
+        self.update_operation = UpdateOperation::Idle;
+        self.shared
+            .push_ui_notification(UiNotification::CloseUpdateProgress);
+        self.shared
+            .error_logger
+            .log(&format!("update install failed: {error_msg}"), true);
+        self.shared
+            .push_ui_notification(UiNotification::ShowMessageBox {
+                title: "Update Failed".to_string(),
+                message: format!(
+                    "Razer Auto Polling Rate could not install the update.\n\n{error_msg}"
+                ),
+                is_error: true,
+            });
+    }
+
+    fn compute_next_wait(&self) -> Option<Duration> {
+        let mut deadline: Option<Duration> = None;
+
+        // 1. Update check schedule
+        if let Some(next_upd) = self.next_auto_update_check {
+            let rem = next_upd.saturating_duration_since(Instant::now());
+            deadline = Some(deadline.map_or(rem, |d| d.min(rem)));
+        }
+
+        // 2. Polling / recovery schedule
+        let poll_wait: Option<Duration> = if !self.detection_enabled && !self.turbo_automation_used
+        {
+            None
+        } else if self.idle_policy.is_paused() {
+            // Wireless CrazyLight idle: sleep indefinitely until OS input/focus/USB event!
+            None
+        } else if self.last_verified_wireless_crazylight
+            && !self.settings.diagnostic_logging
+            && self.settings.detection_mode == DetectionMode::Foreground
+        {
+            // Verified active wireless CrazyLight: sleep until exact 10s idle boundary or 60s battery due!
+            let now_mono = monotonic_ms(self.shared.start_instant);
+            let now_epoch = epoch_ms();
+            let last_input = self
+                .activity_tracker
+                .lock()
+                .ok()
+                .and_then(|t| t.selected_mouse().map(|m| t.get_last_activity(Some(m))))
+                .unwrap_or(0);
+            let until_idle = self
+                .idle_policy
+                .remaining_until_idle_ms(last_input, now_mono);
+            let until_batt = self.telemetry_reader.remaining_until_due_ms(now_epoch);
+            let ms = until_idle.min(until_batt).max(50);
+            Some(Duration::from_millis(ms))
+        } else {
+            // Razer continuous verification (Synapse drift protection), wired CrazyLight,
+            // running-process mode, diagnostic logging, or error recovery.
+            let interval = self
+                .settings
+                .polling_check_interval_ms
+                .max(crate::config::app_config::MIN_POLLING_CHECK_INTERVAL_MS);
+            Some(Duration::from_millis(interval))
+        };
+
+        if let Some(pw) = poll_wait {
+            deadline = Some(deadline.map_or(pw, |d| d.min(pw)));
+        }
+        deadline
+    }
+
+    fn run_loop(mut self) {
+        // Initial startup check
+        self.run_guarded_check(true);
+
+        loop {
+            let wait_dur = self.compute_next_wait();
+            let cmds = self.shared.worker_signal.drain_or_wait(wait_dur);
+
+            let mut need_check = cmds.is_empty(); // timeout wakeup
+            let mut should_exit = false;
+
+            for cmd in cmds {
+                match cmd {
+                    WorkerCommand::ForegroundChanged | WorkerCommand::DeviceChanged => {
+                        need_check = true;
+                    }
+                    WorkerCommand::RawMouse(ev) => {
+                        let now_mono = monotonic_ms(self.shared.start_instant);
+                        let trigger = self
+                            .activity_tracker
+                            .lock()
+                            .map(|mut t| t.handle_raw_event(&ev, now_mono))
+                            .unwrap_or(false);
+                        if trigger {
+                            need_check = true;
+                        }
+                    }
+                    WorkerCommand::ToggleDetection(enabled) => {
+                        self.detection_enabled = enabled;
+                        need_check = true;
+                    }
+                    WorkerCommand::SettingsWindowOpen(open) => {
+                        if open {
+                            need_check = true;
+                        }
+                    }
+                    WorkerCommand::SaveSettings { revision, payload } => {
+                        self.handle_save_settings(revision, payload);
+                        need_check = false; // already checked inside handle_save_settings
+                    }
+                    WorkerCommand::RescanLibraries => {
+                        self.handle_rescan_libraries();
+                    }
+                    WorkerCommand::PickWindowCaptured(proc_info) => {
+                        self.handle_pick_window(proc_info);
+                        need_check = false;
+                    }
+                    WorkerCommand::CheckUpdates { manual } => {
+                        self.handle_check_updates(manual);
+                    }
+                    WorkerCommand::PromptAnswered { release, install } => {
+                        if install && self.handle_install_update(release) {
+                            should_exit = true;
+                            break;
+                        }
+                    }
+                    WorkerCommand::Shutdown => {
+                        should_exit = true;
+                        break;
+                    }
+                }
+            }
+
+            if should_exit {
+                break;
+            }
+
+            if let Some(next_upd) = self.next_auto_update_check {
+                if Instant::now() >= next_upd {
+                    self.next_auto_update_check = Some(Instant::now() + UPDATE_POLL_INTERVAL);
+                    self.handle_check_updates(false);
+                }
+            }
+
+            if need_check {
+                self.run_guarded_check(false);
+            }
+        }
+
+        // Clean shutdown: reset idle policy and turn CrazyLight Turbo Mode off if used!
+        self.idle_policy.reset();
+        if self.turbo_automation_used {
+            self.detection_enabled = false;
+            self.check_polling_rate(false);
+        }
+        close_all_native_hid_output_handles();
+        self.diagnostic_logger.stop(Utc::now(), "app quitting");
+    }
+}
+
+/// Starts the full native Windows application (daemon message window, tray icon,
+/// Raw Input monitor, `SetWinEventHook`, F3 Pick Window hotkey, on-demand egui windows,
+/// and event-driven backend worker thread).
+#[cfg(windows)]
+pub fn run_native_app() -> i32 {
+    use std::cell::RefCell;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows::core::PCWSTR;
+    use windows::Win32::Devices::HumanInterfaceDevice::HidD_GetHidGuid;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::HiDpi::{
+        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+        GetSystemMetrics, PostQuitMessage, RegisterClassExW, RegisterDeviceNotificationW,
+        TranslateMessage, UnregisterDeviceNotification, DBT_DEVICEARRIVAL,
+        DBT_DEVICEREMOVECOMPLETE, DBT_DEVTYP_DEVICEINTERFACE, DEV_BROADCAST_DEVICEINTERFACE_W,
+        HDEVNOTIFY, MSG, REGISTER_NOTIFICATION_FLAGS, SM_CXSMICON, WM_DEVICECHANGE, WM_HOTKEY,
+        WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSEXW,
+    };
+
+    use crate::hardware::raw_input::{handle_wm_input, register_raw_mouse_input};
+    use crate::platform::hotkey::{
+        register_pick_window_f3, unregister_pick_window_f3, HOTKEY_ID_PICK_WINDOW,
+    };
+    use crate::process::win_events::ForegroundEventHook;
+    use crate::tray::icons::create_hicon_from_bgra;
+    use crate::tray::shell_tray::win32_tray::{
+        register_taskbar_created_msg, ShellTrayIcon, WM_TRAY_ICON,
+    };
+    use crate::tray::shell_tray::{
+        MENU_ID_CHECK_UPDATES, MENU_ID_EXIT, MENU_ID_PICK_WINDOW, MENU_ID_SETTINGS,
+        MENU_ID_TOGGLE_ENABLED,
+    };
+    use crate::ui::settings_window::SettingsWindowContent;
+    use crate::ui::update_windows::{
+        UpdateChangelogContent, UpdateProgressContent, UpdatePromptContent,
+    };
+    use crate::ui::win32_host::win32_impl::{
+        create_egui_window, destroy_egui_window, focus_existing_window,
+    };
+    use crate::ui::win32_host::WindowConfig;
+
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
+    let paths = AppPaths::resolve_default();
+    let error_logger = ErrorLogger::new(&paths.error_log);
+
+    // Load persisted config.json BEFORE any migration or window creation (never wipe on error).
+    let store = match PersistentStore::load(&paths.store_json) {
+        Ok(s) => s,
+        Err(err) => {
+            error_logger.log(
+                &format!("Unable to initialize persisted settings: {err}"),
+                true,
+            );
+            show_message_box(
+                "Razer Auto Polling Rate",
+                &format!("Unable to initialize persisted settings:\n\n{err}"),
+                true,
+            );
+            return 1;
+        }
+    };
+
+    if let Err(err) = ensure_config_file(&paths, &store, &mut |w| error_logger.log(w, true)) {
+        error_logger.log(&format!("Failed to ensure config.ini: {err}"), true);
+    }
+    let initial_cfg = read_app_config(&paths.config_ini);
+    for w in &initial_cfg.warnings {
+        error_logger.log(w, true);
+    }
+
+    // Apply autostart on startup (native Win32 Registry), skipping isolated test/benchmark overrides
+    if !is_isolated_user_data_override() {
+        if let Ok(exe) = std::env::current_exe() {
+            match apply_autostart(initial_cfg.settings.autostart, &exe) {
+                Ok(()) => error_logger.log(
+                    if initial_cfg.settings.autostart {
+                        "enabled autostart"
+                    } else {
+                        "disabled autostart"
+                    },
+                    false,
+                ),
+                Err(e) => error_logger.log(&format!("autostart update failed: {e}"), true),
+            }
+        }
+    }
+
+    let app_display_version = current_app_display_version();
+    let worker_signal = Arc::new(WorkerSignal::new());
+
+    let shared = Arc::new(SharedAppRuntime {
+        paths: paths.clone(),
+        app_display_version: app_display_version.clone(),
+        start_instant: Instant::now(),
+        error_logger: error_logger.clone(),
+        settings_bridge: Arc::new(SettingsSharedBridge::new()),
+        runtime_snapshot: Mutex::new(RuntimeStatus::default()),
+        tray_menu_state: Mutex::new(TrayMenuState::default()),
+        update_progress_state: Arc::new(Mutex::new(UpdateProgressState {
+            version: String::new(),
+            status: "Preparing download…".to_string(),
+            detail: String::new(),
+            fraction: Some(0.0),
+        })),
+        ui_events: Mutex::new(Vec::new()),
+        store: Mutex::new(store),
+        libraries: Mutex::new(Vec::new()),
+        scanned_games: Mutex::new(Vec::new()),
+        settings_window_open: AtomicBool::new(false),
+        picking_window: AtomicBool::new(false),
+        worker_signal: Arc::clone(&worker_signal),
+        ui_hwnd: Mutex::new(0),
+        settings_hwnd: Mutex::new(0),
+        progress_hwnd: Mutex::new(0),
+    });
+
+    // Check if post-update What's New changelog should be shown
+    {
+        let pending_cl: Option<PendingChangelog> = shared
+            .store
+            .lock()
+            .ok()
+            .and_then(|s| s.get("updates.pendingChangelog"));
+        if should_show_installed_changelog(pending_cl.as_ref(), &app_display_version) {
+            let shared_cl = Arc::clone(&shared);
+            let pending = pending_cl.expect("checked some");
+            std::thread::spawn(move || {
+                let recent =
+                    fetch_json::<Vec<ReleaseInfo>>(UPDATE_RELEASES_URL).unwrap_or_default();
+                let entries = build_recent_changelog_entries(&recent, Some(&pending), 5);
+                if let Ok(mut s) = shared_cl.store.lock() {
+                    let _ = s.delete("updates.pendingChangelog");
+                }
+                shared_cl.push_ui_notification(UiNotification::ShowUpdateChangelog {
+                    releases: entries,
+                });
+            });
+        }
+    }
+
+    struct DaemonUiState {
+        shared: Arc<SharedAppRuntime>,
+        tray: Option<ShellTrayIcon>,
+        icon_cache: TrayIconBitmapCache,
+        raw_filter: RawMouseFilter,
+        taskbar_created_msg: u32,
+        settings_hwnd: Option<HWND>,
+        prompt_hwnd: Option<HWND>,
+        progress_hwnd: Option<HWND>,
+        changelog_hwnd: Option<HWND>,
+        dev_notify: HDEVNOTIFY,
+    }
+
+    thread_local! {
+        static DAEMON_STATE: RefCell<Option<DaemonUiState>> = const { RefCell::new(None) };
+    }
+
+    fn build_tray_hicon(
+        cache: &TrayIconBitmapCache,
+        icon_name: &str,
+        rate_for_battery: Option<u32>,
+        battery_percent: Option<u8>,
+        charging: Option<bool>,
+        has_device: bool,
+    ) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
+        let icon_px = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16) as u32;
+        let scale = if icon_px >= 28 { 2 } else { 1 };
+        let bm = if let (Some(rate), true) = (
+            rate_for_battery,
+            has_device && (battery_percent.is_some() || charging == Some(true)),
+        ) {
+            cache
+                .get_or_render_battery(
+                    rate,
+                    battery_percent,
+                    charging == Some(true),
+                    scale,
+                    PixelFormat::Bgra,
+                )
+                .ok()?
+        } else if let Some(rate) = rate_for_battery {
+            load_colorized_rate_icon(rate, PixelFormat::Bgra).ok()?
+        } else {
+            load_loading_icon(PixelFormat::Bgra).ok()?
+        };
+        let _ = icon_name;
+        create_hicon_from_bgra(&bm).ok()
+    }
+
+    fn open_settings_window(st: &mut DaemonUiState) {
+        if let Some(hwnd) = st.settings_hwnd {
+            focus_existing_window(hwnd, false);
+            return;
+        }
+        let snapshot = st.shared.load_settings_snapshot();
+        let shared = Arc::clone(&st.shared);
+        let bridge = Arc::clone(&st.shared.settings_bridge);
+        let cfg_path = st.shared.paths.config_ini.clone();
+        let logs_dir = st.shared.paths.diagnostic_logs_dir.clone();
+
+        let content = SettingsWindowContent::new(
+            snapshot,
+            bridge,
+            cfg_path,
+            logs_dir,
+            move |act| match act {
+                SettingsUiAction::Save { revision, payload } => {
+                    shared.post_worker(WorkerCommand::SaveSettings { revision, payload });
+                }
+                SettingsUiAction::RescanLibraries => {
+                    shared.post_worker(WorkerCommand::RescanLibraries);
+                }
+                SettingsUiAction::CheckForUpdates => {
+                    shared.post_worker(WorkerCommand::CheckUpdates { manual: true });
+                }
+                SettingsUiAction::OpenConfigIni | SettingsUiAction::OpenDiagnosticLogs => {}
+                SettingsUiAction::WindowClosed => {
+                    shared.settings_window_open.store(false, Ordering::Relaxed);
+                    if let Ok(mut h) = shared.settings_hwnd.lock() {
+                        *h = 0;
+                    }
+                    shared.post_worker(WorkerCommand::SettingsWindowOpen(false));
+                    DAEMON_STATE.with(|slot| {
+                        if let Some(ref mut d) = *slot.borrow_mut() {
+                            d.settings_hwnd = None;
+                        }
+                    });
+                }
+            },
+        );
+
+        let cfg = WindowConfig {
+            title: "Razer Auto Polling Rate Settings".to_string(),
+            width: 1120,
+            height: 760,
+            min_width: Some(900),
+            min_height: Some(620),
+            resizable: true,
+            minimizable: true,
+            maximizable: true,
+            closable: true,
+            always_on_top: false,
+        };
+        if let Ok(hwnd) = create_egui_window(cfg, Box::new(content)) {
+            st.settings_hwnd = Some(hwnd);
+            st.shared
+                .settings_window_open
+                .store(true, Ordering::Relaxed);
+            if let Ok(mut h) = st.shared.settings_hwnd.lock() {
+                *h = hwnd.0 as isize;
+            }
+            st.shared
+                .post_worker(WorkerCommand::SettingsWindowOpen(true));
+        }
+    }
+
+    fn process_ui_notifications(st: &mut DaemonUiState, daemon_hwnd: HWND) {
+        let events = st
+            .shared
+            .ui_events
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+
+        for ev in events {
+            match ev {
+                UiNotification::UpdateTray {
+                    icon_name,
+                    tooltip,
+                    rate_for_battery,
+                    battery_percent,
+                    charging,
+                    has_device,
+                    menu: _,
+                } => {
+                    let hicon = build_tray_hicon(
+                        &st.icon_cache,
+                        &icon_name,
+                        rate_for_battery,
+                        battery_percent,
+                        charging,
+                        has_device,
+                    );
+                    if let Some(tray) = &mut st.tray {
+                        tray.update(hicon, &tooltip);
+                    }
+                }
+                UiNotification::ShowUpdatePrompt {
+                    release,
+                    current_version,
+                } => {
+                    if let Some(hwnd) = st.prompt_hwnd {
+                        focus_existing_window(hwnd, true);
+                        continue;
+                    }
+                    let shared = Arc::clone(&st.shared);
+                    let rel_clone = release.clone();
+                    let content = UpdatePromptContent::new(
+                        release.tag_name.clone(),
+                        current_version,
+                        move |install| {
+                            DAEMON_STATE.with(|slot| {
+                                if let Some(ref mut d) = *slot.borrow_mut() {
+                                    d.prompt_hwnd = None;
+                                }
+                            });
+                            shared.post_worker(WorkerCommand::PromptAnswered {
+                                release: rel_clone,
+                                install,
+                            });
+                        },
+                    );
+                    let cfg = WindowConfig {
+                        title: "Razer Auto Polling Rate Update".to_string(),
+                        width: 440,
+                        height: 230,
+                        min_width: None,
+                        min_height: None,
+                        resizable: false,
+                        minimizable: false,
+                        maximizable: false,
+                        closable: true,
+                        always_on_top: true,
+                    };
+                    if let Ok(hwnd) = create_egui_window(cfg, Box::new(content)) {
+                        st.prompt_hwnd = Some(hwnd);
+                    }
+                }
+                UiNotification::ShowUpdateProgress { version: _ } => {
+                    if st.progress_hwnd.is_some() {
+                        continue;
+                    }
+                    let content =
+                        UpdateProgressContent::new(Arc::clone(&st.shared.update_progress_state));
+                    let cfg = WindowConfig {
+                        title: "Razer Auto Polling Rate Update".to_string(),
+                        width: 420,
+                        height: 176,
+                        min_width: None,
+                        min_height: None,
+                        resizable: false,
+                        minimizable: false,
+                        maximizable: false,
+                        closable: false,
+                        always_on_top: false,
+                    };
+                    if let Ok(hwnd) = create_egui_window(cfg, Box::new(content)) {
+                        st.progress_hwnd = Some(hwnd);
+                        if let Ok(mut h) = st.shared.progress_hwnd.lock() {
+                            *h = hwnd.0 as isize;
+                        }
+                    }
+                }
+                UiNotification::CloseUpdateProgress => {
+                    if let Some(hwnd) = st.progress_hwnd.take() {
+                        if let Ok(mut h) = st.shared.progress_hwnd.lock() {
+                            *h = 0;
+                        }
+                        destroy_egui_window(hwnd);
+                    }
+                }
+                UiNotification::ShowUpdateChangelog { releases } => {
+                    if let Some(hwnd) = st.changelog_hwnd {
+                        focus_existing_window(hwnd, false);
+                        continue;
+                    }
+                    let content = UpdateChangelogContent::new(releases, || {
+                        DAEMON_STATE.with(|slot| {
+                            if let Some(ref mut d) = *slot.borrow_mut() {
+                                d.changelog_hwnd = None;
+                            }
+                        });
+                    });
+                    let cfg = WindowConfig {
+                        title: format!("What's New - {}", st.shared.app_display_version),
+                        width: 580,
+                        height: 620,
+                        min_width: Some(460),
+                        min_height: Some(320),
+                        resizable: true,
+                        minimizable: true,
+                        maximizable: true,
+                        closable: true,
+                        always_on_top: false,
+                    };
+                    if let Ok(hwnd) = create_egui_window(cfg, Box::new(content)) {
+                        st.changelog_hwnd = Some(hwnd);
+                    }
+                }
+                UiNotification::ShowMessageBox {
+                    title,
+                    message,
+                    is_error,
+                } => {
+                    show_message_box(&title, &message, is_error);
+                }
+                UiNotification::QuitApp => {
+                    if let Some(hwnd) = st.progress_hwnd.take() {
+                        destroy_egui_window(hwnd);
+                    }
+                    if let Some(hwnd) = st.settings_hwnd.take() {
+                        destroy_egui_window(hwnd);
+                    }
+                    if let Some(hwnd) = st.prompt_hwnd.take() {
+                        destroy_egui_window(hwnd);
+                    }
+                    if let Some(hwnd) = st.changelog_hwnd.take() {
+                        destroy_egui_window(hwnd);
+                    }
+                    if let Some(tray) = &mut st.tray {
+                        tray.remove();
+                    }
+                    unregister_pick_window_f3(daemon_hwnd);
+                    unsafe {
+                        PostQuitMessage(0);
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe extern "system" fn daemon_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        DAEMON_STATE.with(|slot| {
+            let mut borrow = slot.borrow_mut();
+            let Some(st) = borrow.as_mut() else {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            };
+
+            if msg == st.taskbar_created_msg && st.taskbar_created_msg != 0 {
+                if let Some(tray) = &mut st.tray {
+                    let _ = tray.add_to_shell();
+                }
+                return LRESULT(0);
+            }
+
+            match msg {
+                WM_APP_BACKEND_NOTIFY => {
+                    process_ui_notifications(st, hwnd);
+                    LRESULT(0)
+                }
+                WM_INPUT => {
+                    let now_ms = monotonic_ms(st.shared.start_instant);
+                    if let Some(ev) = handle_wm_input(lparam, &mut st.raw_filter, now_ms) {
+                        st.shared.post_worker(WorkerCommand::RawMouse(ev));
+                    }
+                    LRESULT(0)
+                }
+                WM_INPUT_DEVICE_CHANGE => {
+                    st.shared
+                        .post_worker(WorkerCommand::RawMouse(RawMouseEvent::DeviceChange));
+                    LRESULT(0)
+                }
+                WM_DEVICECHANGE => {
+                    let code = wparam.0 as u32;
+                    if code == DBT_DEVICEARRIVAL || code == DBT_DEVICEREMOVECOMPLETE {
+                        st.shared.post_worker(WorkerCommand::DeviceChanged);
+                    }
+                    LRESULT(0)
+                }
+                WM_HOTKEY => {
+                    if wparam.0 as i32 == HOTKEY_ID_PICK_WINDOW
+                        && st.shared.picking_window.swap(false, Ordering::Relaxed)
+                    {
+                        unregister_pick_window_f3(hwnd);
+                        if let Some(fg) = get_foreground_process_snapshot() {
+                            st.shared.post_worker(WorkerCommand::PickWindowCaptured(fg));
+                        } else if let Some(tray) = &mut st.tray {
+                            tray.update(None, "Pick Window failed: Could not identify the focused process");
+                        }
+                    }
+                    LRESULT(0)
+                }
+                WM_TRAY_ICON => {
+                    let mouse_msg = (lparam.0 & 0xFFFF) as u32;
+                    if mouse_msg == WM_LBUTTONUP || mouse_msg == WM_RBUTTONUP {
+                        let menu_state = st
+                            .shared
+                            .tray_menu_state
+                            .lock()
+                            .map(|m| m.clone())
+                            .unwrap_or_default();
+                        let selected_cmd = st
+                            .tray
+                            .as_ref()
+                            .and_then(|tray| tray.show_context_menu(&menu_state));
+                        match selected_cmd {
+                            Some(MENU_ID_SETTINGS) => open_settings_window(st),
+                            Some(MENU_ID_TOGGLE_ENABLED) => {
+                                let next = !menu_state.detection_enabled;
+                                if let Ok(mut m) = st.shared.tray_menu_state.lock() {
+                                    m.detection_enabled = next;
+                                }
+                                st.shared.post_worker(WorkerCommand::ToggleDetection(next));
+                            }
+                            Some(MENU_ID_PICK_WINDOW) => {
+                                if register_pick_window_f3(hwnd) {
+                                    st.shared.picking_window.store(true, Ordering::Relaxed);
+                                    if let Ok(mut m) = st.shared.tray_menu_state.lock() {
+                                        m.picking_window = true;
+                                    }
+                                    let default_rate = read_app_config(&st.shared.paths.config_ini)
+                                        .settings
+                                        .default_game_polling_rate;
+                                    if let Some(tray) = &mut st.tray {
+                                        let loading =
+                                            load_loading_icon(PixelFormat::Bgra)
+                                                .ok()
+                                                .and_then(|b| create_hicon_from_bgra(&b).ok());
+                                        tray.update(
+                                            loading,
+                                            &format!(
+                                                "Focus the app or game, then press F3 to add it at {default_rate} Hz"
+                                            ),
+                                        );
+                                    }
+                                } else {
+                                    st.shared
+                                        .error_logger
+                                        .log("failed to register F3 for window picking", true);
+                                    if let Some(tray) = &mut st.tray {
+                                        tray.update(
+                                            None,
+                                            "Could not register F3 for window picking",
+                                        );
+                                    }
+                                }
+                            }
+                            Some(MENU_ID_CHECK_UPDATES) => {
+                                st.shared
+                                    .post_worker(WorkerCommand::CheckUpdates { manual: true });
+                            }
+                            Some(MENU_ID_EXIT) => {
+                                st.shared.post_worker(WorkerCommand::Shutdown);
+                                // Wait briefly for backend worker to turn Turbo off & close HID handles,
+                                // then quit cleanly.
+                                if let Some(tray) = &mut st.tray {
+                                    tray.remove();
+                                }
+                                unregister_pick_window_f3(hwnd);
+                                PostQuitMessage(0);
+                            }
+                            _ => {}
+                        }
+                    }
+                    LRESULT(0)
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+        })
+    }
+
+    let class_name: Vec<u16> = OsStr::new("RAPR_DaemonMessageWindow")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let title_w: Vec<u16> = OsStr::new("Razer auto polling rate")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let daemon_hwnd = unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(daemon_wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+
+        match CreateWindowExW(
+            Default::default(),
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            Default::default(),
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        ) {
+            Ok(h) => h,
+            Err(err) => {
+                error_logger.log(&format!("Failed to create daemon window: {err}"), true);
+                return 1;
+            }
+        }
+    };
+
+    if let Ok(mut h) = shared.ui_hwnd.lock() {
+        *h = daemon_hwnd.0 as isize;
+    }
+
+    let taskbar_created_msg = register_taskbar_created_msg();
+    let initial_icon = load_loading_icon(PixelFormat::Bgra)
+        .ok()
+        .and_then(|b| create_hicon_from_bgra(&b).ok())
+        .unwrap_or_default();
+    let tray = ShellTrayIcon::new(
+        daemon_hwnd,
+        initial_icon,
+        "Searching for supported polling-rate mouse",
+    )
+    .ok();
+
+    let raw_ok = register_raw_mouse_input(daemon_hwnd).is_ok();
+
+    // Register HID device arrival/removal notifications
+    let dev_notify = unsafe {
+        let mut filter = DEV_BROADCAST_DEVICEINTERFACE_W {
+            dbcc_size: std::mem::size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32,
+            dbcc_devicetype: DBT_DEVTYP_DEVICEINTERFACE.0,
+            dbcc_reserved: 0,
+            dbcc_classguid: HidD_GetHidGuid(),
+            dbcc_name: [0],
+        };
+        RegisterDeviceNotificationW(
+            windows::Win32::Foundation::HANDLE(daemon_hwnd.0),
+            &mut filter as *mut _ as *const _,
+            REGISTER_NOTIFICATION_FLAGS(0),
+        )
+        .unwrap_or_default()
+    };
+
+    DAEMON_STATE.with(|slot| {
+        *slot.borrow_mut() = Some(DaemonUiState {
+            shared: Arc::clone(&shared),
+            tray,
+            icon_cache: TrayIconBitmapCache::new(),
+            raw_filter: RawMouseFilter::new(),
+            taskbar_created_msg,
+            settings_hwnd: None,
+            prompt_hwnd: None,
+            progress_hwnd: None,
+            changelog_hwnd: None,
+            dev_notify,
+        });
+    });
+
+    // Install native event-driven foreground hook on this Win32 UI thread!
+    let shared_fg = Arc::clone(&shared);
+    let _fg_hook = ForegroundEventHook::install(move || {
+        shared_fg.post_worker(WorkerCommand::ForegroundChanged);
+    });
+
+    // Spawn backend worker thread
+    let worker_shared = Arc::clone(&shared);
+    let initial_settings = initial_cfg.settings;
+    let worker_handle = std::thread::Builder::new()
+        .name("rapr-backend".to_string())
+        .spawn(move || {
+            let engine = BackendEngine::new(worker_shared, initial_settings);
+            engine.run_loop();
+        })
+        .expect("spawn backend worker");
+
+    if raw_ok {
+        shared.post_worker(WorkerCommand::RawMouse(RawMouseEvent::Ready));
+    }
+
+    // Native Win32 message loop (0% CPU while idle!)
+    unsafe {
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    // Clean teardown
+    shared.post_worker(WorkerCommand::Shutdown);
+    let _ = worker_handle.join();
+
+    DAEMON_STATE.with(|slot| {
+        if let Some(mut st) = slot.borrow_mut().take() {
+            if let Some(mut tray) = st.tray.take() {
+                tray.remove();
+            }
+            if !st.dev_notify.0.is_null() {
+                unsafe {
+                    let _ = UnregisterDeviceNotification(st.dev_notify);
+                }
+            }
+        }
+    });
+    unsafe {
+        let _ = DestroyWindow(daemon_hwnd);
+    }
+    0
+}
+
+#[cfg(not(windows))]
+pub fn run_native_app() -> i32 {
+    eprintln!("RazerAutoPollingRate is a native Windows application.");
+    1
+}

@@ -11,12 +11,12 @@ Windows releases are created by the **Release Windows** GitHub Actions workflow.
 
 That is the entire release process. The workflow automatically:
 
-- calculates the next version from `package.json` using the selected `patch`, `minor`, or `major` bump;
-- updates `package.json` and `package-lock.json`;
+- calculates the next version from `Cargo.toml` using the selected `patch`, `minor`, or `major` bump;
+- updates `Cargo.toml` and `Cargo.lock`;
 - promotes hand-written notes from `## Unreleased` in `CHANGELOG.md`, or generates release notes from changes since the previous tag when `Unreleased` is empty;
 - writes the new `## vX.Y.Z` changelog section;
 - creates or reuses a `release/vX.Y.Z` branch and release pull request;
-- runs the test suite, dependency audit, and Windows Squirrel build on the exact release candidate;
+- runs the Rust test suite, RustSec dependency audit, and Windows Inno Setup + portable ZIP build on the exact release candidate;
 - waits for all repository-required checks and merges the release pull request into protected `main`;
 - builds the release artifacts again from the exact merged commit;
 - generates `SHA256SUMS.txt`;
