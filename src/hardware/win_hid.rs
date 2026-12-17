@@ -153,7 +153,7 @@ mod win_impl {
     pub fn inspect_caps_from_handle(handle: HANDLE, path: &str) -> Result<HidCaps, HidError> {
         unsafe {
             let mut preparsed = PHIDP_PREPARSED_DATA::default();
-            if !HidD_GetPreparsedData(handle, &mut preparsed) {
+            if HidD_GetPreparsedData(handle, &mut preparsed) == 0 {
                 let code = GetLastError().0;
                 return Err(HidError::Message(format!(
                     "HidD_GetPreparsedData({path}) failed (Win32Error={code})"
@@ -190,11 +190,11 @@ mod win_impl {
 
     fn read_hid_string(
         handle: HANDLE,
-        getter: unsafe fn(HANDLE, *mut std::ffi::c_void, u32) -> bool,
+        getter: unsafe fn(HANDLE, *mut std::ffi::c_void, u32) -> u8,
     ) -> Option<String> {
         let mut buf = [0u16; 256];
         let ok = unsafe { getter(handle, buf.as_mut_ptr() as *mut _, (buf.len() * 2) as u32) };
-        if !ok {
+        if ok == 0 {
             return None;
         }
         let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
@@ -291,7 +291,7 @@ mod win_impl {
                 ..Default::default()
             };
             let got_attrs = unsafe { HidD_GetAttributes(handle, &mut attrs) };
-            if got_attrs {
+            if got_attrs != 0 {
                 let vid_match = vendor_id == 0 || attrs.VendorID == vendor_id;
                 let pid_match = product_id == 0 || attrs.ProductID == product_id;
                 if vid_match && pid_match {
@@ -444,7 +444,7 @@ mod win_impl {
             let ok = unsafe {
                 HidD_SetFeature(self.handle, data.as_ptr() as *const _, data.len() as u32)
             };
-            if ok {
+            if ok != 0 {
                 Ok(data.len())
             } else {
                 let code = unsafe { GetLastError().0 };
@@ -465,7 +465,7 @@ mod win_impl {
             let ok = unsafe {
                 HidD_GetFeature(self.handle, buf.as_mut_ptr() as *mut _, buf.len() as u32)
             };
-            if ok {
+            if ok != 0 {
                 Ok(buf)
             } else {
                 let code = unsafe { GetLastError().0 };
@@ -578,7 +578,7 @@ mod win_impl {
                     padded.len() as u32,
                 )
             };
-            if ok {
+            if ok != 0 {
                 session.last_used = Instant::now();
                 Ok(())
             } else {

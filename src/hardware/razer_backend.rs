@@ -1,3 +1,4 @@
+use nusb::MaybeFuture;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -70,10 +71,12 @@ impl RazerUsbHandle for NusbRazerHandle {
         let dev = self
             .device_info
             .open()
+            .wait()
             .map_err(|e| BackendError::Transport(format!("nusb open failed: {e}")))?;
         let iface = dev
             .claim_interface(interface_index)
-            .or_else(|_| dev.claim_interface(0))
+            .wait()
+            .or_else(|_| dev.claim_interface(0).wait())
             .map_err(|e| {
                 BackendError::Transport(format!(
                     "nusb claim_interface({interface_index}) failed: {e}"
@@ -95,15 +98,17 @@ impl RazerUsbHandle for NusbRazerHandle {
             .interface
             .as_ref()
             .ok_or_else(|| BackendError::Transport("WinUSB interface not claimed".to_string()))?;
-        let ctrl = nusb::transfer::Control {
+        let ctrl = nusb::transfer::ControlOut {
             control_type: nusb::transfer::ControlType::Class,
             recipient: nusb::transfer::Recipient::Interface,
             request,
             value,
             index,
+            data,
         };
         iface
-            .control_out_blocking(ctrl, data, Duration::from_millis(2000))
+            .control_out(ctrl, Duration::from_millis(2000))
+            .wait()
             .map_err(|e| BackendError::Transport(format!("WinUSB SET_REPORT failed: {e}")))?;
         Ok(())
     }
@@ -119,19 +124,20 @@ impl RazerUsbHandle for NusbRazerHandle {
             .interface
             .as_ref()
             .ok_or_else(|| BackendError::Transport("WinUSB interface not claimed".to_string()))?;
-        let ctrl = nusb::transfer::Control {
+        let ctrl = nusb::transfer::ControlIn {
             control_type: nusb::transfer::ControlType::Class,
             recipient: nusb::transfer::Recipient::Interface,
             request,
             value,
             index,
+            length: u16::try_from(length).map_err(|_| {
+                BackendError::Transport("WinUSB GET_REPORT length exceeds u16".to_string())
+            })?,
         };
-        let mut buf = vec![0u8; length];
-        let n = iface
-            .control_in_blocking(ctrl, &mut buf, Duration::from_millis(2000))
-            .map_err(|e| BackendError::Transport(format!("WinUSB GET_REPORT failed: {e}")))?;
-        buf.truncate(n);
-        Ok(buf)
+        iface
+            .control_in(ctrl, Duration::from_millis(2000))
+            .wait()
+            .map_err(|e| BackendError::Transport(format!("WinUSB GET_REPORT failed: {e}")))
     }
 
     fn release_and_close(&mut self) {
@@ -143,6 +149,7 @@ impl RazerUsbHandle for NusbRazerHandle {
 impl RazerUsbProvider for NusbRazerUsbProvider {
     fn discover_candidates(&self) -> Result<Vec<WinUsbDeviceCandidate>, BackendError> {
         let iter = nusb::list_devices()
+            .wait()
             .map_err(|e| BackendError::Transport(format!("nusb list_devices failed: {e}")))?;
         let mut out = Vec::new();
         for info in iter {
@@ -168,6 +175,7 @@ impl RazerUsbProvider for NusbRazerUsbProvider {
         candidate: &WinUsbDeviceCandidate,
     ) -> Result<Box<dyn RazerUsbHandle>, BackendError> {
         let iter = nusb::list_devices()
+            .wait()
             .map_err(|e| BackendError::Transport(format!("nusb list_devices failed: {e}")))?;
         let matched = iter
             .filter(|d| {
