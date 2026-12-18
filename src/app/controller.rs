@@ -10,7 +10,9 @@ use crate::app::state::{
     build_editor_config_entries, build_game_cards, EditorRule, RuntimeStatus, SettingsSavePayload,
     SettingsSaveResult, SettingsSnapshot,
 };
-use crate::config::app_config::{read_app_config, write_app_config, AppSettings, DetectionMode};
+use crate::config::app_config::{
+    read_app_config, write_app_config, AppConfig, AppSettings, DetectionMode,
+};
 use crate::config::game_metadata::{is_game_hidden, is_rule_hidden, normalize_game_metadata};
 use crate::config::migration::{ensure_config_file, AppPaths};
 use crate::config::rates::{parse_polling_rate, resolve_supported_polling_rate};
@@ -30,7 +32,10 @@ use crate::hardware::pulsar_backend::{CrazyLightDiscoveryCache, PulsarCrazyLight
 use crate::hardware::raw_input::{RawMouseEvent, RawMouseFilter};
 use crate::hardware::razer_backend::{NusbRazerUsbProvider, RazerBackend};
 use crate::hardware::runtime::{select_preferred_mouse_backend, CheckGuard, GuardRunResult};
-use crate::hardware::telemetry::{format_mouse_telemetry, MouseTelemetryReader};
+use crate::hardware::telemetry::{
+    format_mouse_telemetry, MouseTelemetryReader, BATTERY_REFRESH_MS,
+    WIRELESS_BACKGROUND_BATTERY_REFRESH_MS,
+};
 use crate::hardware::turbo::{apply_turbo_mode, desired_turbo_target, supports_turbo_mode};
 use crate::hardware::win_hid::close_all_native_hid_output_handles;
 use crate::hardware::win_usb_enum::list_usb_devices_native;
@@ -71,7 +76,6 @@ use crate::updater::version::{
 
 const UPDATE_STARTUP_DELAY: Duration = Duration::from_secs(10);
 const UPDATE_POLL_INTERVAL: Duration = Duration::from_secs(3600);
-const FOREGROUND_WATCHDOG_INTERVAL: Duration = Duration::from_millis(1000);
 const FOREGROUND_MISS_RECHECK_INTERVAL: Duration = Duration::from_millis(250);
 const FOREGROUND_SETTLE_DELAY: Duration = Duration::from_millis(150);
 
@@ -118,6 +122,9 @@ pub enum WorkerCommand {
     },
     RawMouse(RawMouseEvent),
     DeviceChanged,
+    SessionLocked(bool),
+    DisplayOff(bool),
+    SystemSuspending,
     ToggleDetection(bool),
     SettingsWindowOpen(bool),
     SaveSettings {
@@ -222,8 +229,11 @@ pub struct SharedAppRuntime {
     pub store: Mutex<PersistentStore>,
     pub libraries: Mutex<Vec<GameLibrary>>,
     pub scanned_games: Mutex<Vec<DiscoveredGame>>,
+    pub activity_tracker: Arc<Mutex<MouseActivityTracker>>,
     pub settings_window_open: AtomicBool,
     pub picking_window: AtomicBool,
+    pub worker_wants_mouse_wake: AtomicBool,
+    pub session_or_display_inactive: AtomicBool,
     worker_signal: Arc<WorkerSignal>,
     ui_hwnd: Mutex<isize>,
     settings_hwnd: Mutex<isize>,
@@ -348,6 +358,12 @@ fn get_polling_rate_icon_name(polling_rate: u32, is_active: bool) -> String {
 struct BackendEngine {
     shared: Arc<SharedAppRuntime>,
     settings: AppSettings,
+    cached_config: Option<(Option<SystemTime>, u64, AppConfig)>,
+    has_running_mode_rules: bool,
+    session_locked: bool,
+    display_off: bool,
+    force_usb_refresh: bool,
+    verified_wireless_state: Option<(u32, bool, String, bool)>,
     detection_enabled: bool,
     turbo_automation_used: bool,
     last_polling_error: Option<String>,
@@ -429,6 +445,7 @@ impl BackendEngine {
             ..Default::default()
         };
 
+        let activity_tracker = Arc::clone(&shared.activity_tracker);
         Self {
             diagnostic_logger: DiagnosticLogger::new(
                 shared.paths.diagnostic_logs_dir.clone(),
@@ -436,6 +453,12 @@ impl BackendEngine {
             ),
             shared,
             settings: initial_settings,
+            cached_config: None,
+            has_running_mode_rules: false,
+            session_locked: false,
+            display_off: false,
+            force_usb_refresh: true,
+            verified_wireless_state: None,
             detection_enabled: true,
             turbo_automation_used: false,
             last_polling_error: None,
@@ -445,7 +468,7 @@ impl BackendEngine {
             last_foreground_key: None,
             pending_fallback_hwnd: None,
             foreground_settle_deadline: None,
-            activity_tracker: Arc::new(Mutex::new(MouseActivityTracker::new())),
+            activity_tracker,
             crazylight_cache: Arc::new(CrazyLightDiscoveryCache::new()),
             idle_policy: MouseIdlePolicy::new(0),
             telemetry_reader,
@@ -460,6 +483,49 @@ impl BackendEngine {
             updates_enabled_env,
             scoop_managed,
         }
+    }
+
+    fn load_config_cached(&mut self) -> AppConfig {
+        let meta_key = std::fs::metadata(&self.shared.paths.config_ini)
+            .ok()
+            .map(|m| (m.modified().ok(), m.len()));
+        if let (Some((mtime, len)), Some((cached_mtime, cached_len, cached_cfg))) =
+            (meta_key, self.cached_config.as_ref())
+        {
+            if mtime == *cached_mtime && len == *cached_len {
+                return cached_cfg.clone();
+            }
+        }
+        let cfg = read_app_config(&self.shared.paths.config_ini);
+        for w in &cfg.warnings {
+            self.shared.error_logger.log(w, true);
+        }
+        if let Some((mtime, len)) = meta_key {
+            self.cached_config = Some((mtime, len, cfg.clone()));
+        } else {
+            self.cached_config = None;
+        }
+        cfg
+    }
+
+    fn wireless_battery_interval_ms(&self) -> i64 {
+        if self.shared.settings_window_open.load(Ordering::Relaxed) {
+            BATTERY_REFRESH_MS
+        } else {
+            WIRELESS_BACKGROUND_BATTERY_REFRESH_MS
+        }
+    }
+
+    fn sync_shared_wake_flags(&self) {
+        let inactive_screen = self.session_locked || self.display_off;
+        self.shared
+            .session_or_display_inactive
+            .store(inactive_screen, Ordering::Relaxed);
+        let wants_wake = !inactive_screen
+            && (self.idle_policy.is_paused() || !self.last_verified_wireless_crazylight);
+        self.shared
+            .worker_wants_mouse_wake
+            .store(wants_wake, Ordering::Relaxed);
     }
 
     fn current_menu_state(&self) -> TrayMenuState {
@@ -590,10 +656,9 @@ impl BackendEngine {
     fn check_polling_rate(&mut self, first_run: bool) {
         let now_mono = monotonic_ms(self.shared.start_instant);
         let now_epoch = epoch_ms();
-        let cfg = read_app_config(&self.shared.paths.config_ini);
-        for w in &cfg.warnings {
-            self.shared.error_logger.log(w, true);
-        }
+        let was_verified_wireless = self.last_verified_wireless_crazylight;
+        let was_paused = self.idle_policy.is_paused();
+        let cfg = self.load_config_cached();
         self.settings = cfg.settings.clone();
         self.sync_libraries(&cfg.settings, &cfg.game_folders, false);
 
@@ -604,12 +669,19 @@ impl BackendEngine {
             .cloned()
             .collect();
 
+        self.has_running_mode_rules = active_entries
+            .iter()
+            .any(|e| rule_needs_running_processes(e, self.settings.detection_mode));
+        let display_or_session_inactive = self.session_locked || self.display_off;
+
         self.runtime.queries_paused = false;
         self.last_verified_wireless_crazylight = false;
 
         let fallback_hwnd = self.pending_fallback_hwnd.take().unwrap_or(0);
-        let foreground_process = if !self.detection_enabled {
-            self.foreground_cache.clear();
+        let foreground_process = if !self.detection_enabled || display_or_session_inactive {
+            if !self.detection_enabled {
+                self.foreground_cache.clear();
+            }
             self.last_foreground_key = Some(String::new());
             None
         } else {
@@ -619,11 +691,9 @@ impl BackendEngine {
             resolved
         };
 
-        let needs_running = self.settings.diagnostic_logging
-            || (self.detection_enabled
-                && active_entries
-                    .iter()
-                    .any(|e| rule_needs_running_processes(e, self.settings.detection_mode)));
+        let needs_running = !display_or_session_inactive
+            && (self.settings.diagnostic_logging
+                || (self.detection_enabled && self.has_running_mode_rules));
 
         let mut running_processes: Option<Vec<ProcessInfo>> = None;
         let mut running_error: Option<String> = None;
@@ -665,7 +735,8 @@ impl BackendEngine {
 
         // Compute active selection
         let mut matched_game: Option<DiscoveredGame> = None;
-        let selection: PollingSelection = if !self.detection_enabled {
+        let selection: PollingSelection = if !self.detection_enabled || display_or_session_inactive
+        {
             PollingSelection {
                 target_rate: self.settings.inactive_polling_rate,
                 matched_process: None,
@@ -864,6 +935,7 @@ impl BackendEngine {
         }
         if !self.detection_enabled && !manage_turbo {
             self.idle_policy.reset();
+            self.verified_wireless_state = None;
             self.runtime.current_rate = None;
             self.runtime.backend = None;
             self.runtime.device_name = None;
@@ -876,8 +948,60 @@ impl BackendEngine {
             m.insert("requestedTarget".into(), Value::from(requested_target));
             self.record_diag("usb_access_decision", m, true, None);
             self.publish_runtime_to_ui();
+            self.sync_shared_wake_flags();
             return;
         }
+
+        let turbo_target = desired_turbo_target(&selection, self.detection_enabled);
+        let selection_key = serde_json::json!([
+            selection.matched_process,
+            selection.source.as_str(),
+            selection.matched_detection_mode.map(|m| m.as_str()),
+            selection.turbo_mode_ambiguous,
+        ])
+        .to_string();
+        let state_key = (
+            requested_target,
+            turbo_target,
+            selection_key.clone(),
+            self.detection_enabled,
+        );
+
+        let settings_open = self.shared.settings_window_open.load(Ordering::Relaxed);
+        let wireless_batt_interval = self.wireless_battery_interval_ms();
+        if !first_run
+            && !self.force_usb_refresh
+            && was_verified_wireless
+            && !settings_open
+            && self.verified_wireless_state.as_ref() == Some(&state_key)
+        {
+            if display_or_session_inactive {
+                self.last_verified_wireless_crazylight = true;
+                self.runtime.queries_paused = true;
+                self.sync_shared_wake_flags();
+                return;
+            }
+            let last_input = self
+                .activity_tracker
+                .lock()
+                .ok()
+                .and_then(|t| t.selected_mouse().map(|m| t.get_last_activity(Some(m))))
+                .unwrap_or(0);
+            let idle_due = self
+                .idle_policy
+                .remaining_until_idle_ms(last_input, now_mono)
+                == 0;
+            let batt_due = self
+                .telemetry_reader
+                .is_due_with_interval(now_epoch, wireless_batt_interval);
+            if (was_paused && idle_due) || (!was_paused && !idle_due && !batt_due) {
+                self.last_verified_wireless_crazylight = true;
+                self.runtime.queries_paused = was_paused;
+                self.sync_shared_wake_flags();
+                return;
+            }
+        }
+        self.force_usb_refresh = false;
 
         // Hardware discovery & backend selection
         let usb_devices = match list_usb_devices_native() {
@@ -932,6 +1056,7 @@ impl BackendEngine {
 
         if !self.detection_enabled && selection_res.backend.id() != "pulsar-x2-crazylight" {
             self.publish_runtime_to_ui();
+            self.sync_shared_wake_flags();
             return;
         }
 
@@ -951,14 +1076,6 @@ impl BackendEngine {
             .connection_token
             .as_deref()
             .map(|tok| format!("{tok}:{conn_gen}"));
-        let turbo_target = desired_turbo_target(&selection, self.detection_enabled);
-        let selection_key = serde_json::json!([
-            selection.matched_process,
-            selection.source.as_str(),
-            selection.matched_detection_mode.map(|m| m.as_str()),
-            selection.turbo_mode_ambiguous,
-        ])
-        .to_string();
 
         let idle_decision = self.idle_policy.decide(&IdleCheckInput {
             mouse: Some(&selection_res.selected_mouse),
@@ -972,7 +1089,17 @@ impl BackendEngine {
             now_ms: now_mono,
         });
 
+        let eff_batt_interval =
+            if selection_res.selected_mouse.product_id == CRAZYLIGHT_WIRELESS_PID && !settings_open
+            {
+                WIRELESS_BACKGROUND_BATTERY_REFRESH_MS
+            } else {
+                BATTERY_REFRESH_MS
+            };
+
         if idle_decision.pause {
+            self.last_verified_wireless_crazylight = true;
+            self.verified_wireless_state = Some(state_key);
             self.runtime.queries_paused = true;
             let cached_rate = self.runtime.current_rate;
             let active =
@@ -1006,15 +1133,22 @@ impl BackendEngine {
                 self.last_tray_key = idle_key;
             }
             self.publish_runtime_to_ui();
+            self.sync_shared_wake_flags();
             return;
         }
 
         if idle_decision.skip_verification {
             self.last_verified_wireless_crazylight = true;
-            if !self.telemetry_reader.is_due(now_epoch) {
-                if self.shared.settings_window_open.load(Ordering::Relaxed) {
+            self.verified_wireless_state = Some(state_key);
+            if display_or_session_inactive
+                || !self
+                    .telemetry_reader
+                    .is_due_with_interval(now_epoch, eff_batt_interval)
+            {
+                if settings_open {
                     self.publish_runtime_to_ui();
                 }
+                self.sync_shared_wake_flags();
                 return;
             }
             let battery_res = (|| -> Result<(), String> {
@@ -1024,9 +1158,11 @@ impl BackendEngine {
                     .map_err(|e| e.to_string())?;
                 selection_res.backend.open().map_err(|e| e.to_string())?;
                 let before = (self.runtime.battery_percent, self.runtime.charging);
-                let tel = self
-                    .telemetry_reader
-                    .read(selection_res.backend.as_mut(), now_epoch);
+                let tel = self.telemetry_reader.read_with_interval(
+                    selection_res.backend.as_mut(),
+                    now_epoch,
+                    eff_batt_interval,
+                );
                 self.runtime.battery_percent = tel.battery_percent;
                 self.runtime.charging = tel.charging;
                 self.runtime.battery_error = tel.battery_error;
@@ -1038,10 +1174,12 @@ impl BackendEngine {
                 Ok(())
             })();
             selection_res.backend.close();
+            close_all_native_hid_output_handles();
             if let Err(err) = battery_res {
                 self.handle_polling_error(&err);
             } else {
                 self.publish_runtime_to_ui();
+                self.sync_shared_wake_flags();
             }
             return;
         }
@@ -1235,12 +1373,16 @@ impl BackendEngine {
                 }
             }
 
-            let tel = self
-                .telemetry_reader
-                .read(selection_res.backend.as_mut(), now_epoch);
-            self.runtime.battery_percent = tel.battery_percent;
-            self.runtime.charging = tel.charging;
-            self.runtime.battery_error = tel.battery_error;
+            if !display_or_session_inactive {
+                let tel = self.telemetry_reader.read_with_interval(
+                    selection_res.backend.as_mut(),
+                    now_epoch,
+                    eff_batt_interval,
+                );
+                self.runtime.battery_percent = tel.battery_percent;
+                self.runtime.charging = tel.charging;
+                self.runtime.battery_error = tel.battery_error;
+            }
 
             if polling_rate == target_rate
                 && (!manage_turbo || self.runtime.turbo_mode == Some(turbo_target))
@@ -1248,6 +1390,7 @@ impl BackendEngine {
                 self.idle_policy.mark_verified(idle_decision.signature);
                 if selection_res.selected_mouse.product_id == CRAZYLIGHT_WIRELESS_PID {
                     self.last_verified_wireless_crazylight = true;
+                    self.verified_wireless_state = Some(state_key);
                 }
             }
 
@@ -1299,16 +1442,22 @@ impl BackendEngine {
         })();
 
         selection_res.backend.close();
+        if self.last_verified_wireless_crazylight {
+            close_all_native_hid_output_handles();
+        }
 
         if let Err(err_msg) = check_res {
             self.handle_polling_error(&err_msg);
         } else {
             self.publish_runtime_to_ui();
+            self.sync_shared_wake_flags();
         }
     }
 
     fn handle_polling_error(&mut self, error_message: &str) {
         self.idle_policy.reset();
+        self.verified_wireless_state = None;
+        self.force_usb_refresh = true;
         self.verified_tray = None;
         self.last_tray_key.clear();
         self.runtime.queries_paused = false;
@@ -1334,6 +1483,7 @@ impl BackendEngine {
             self.last_polling_error = Some(error_message.to_string());
         }
         self.publish_runtime_to_ui();
+        self.sync_shared_wake_flags();
     }
 
     fn handle_save_settings(&mut self, revision: u64, payload: SettingsSavePayload) {
@@ -1410,6 +1560,8 @@ impl BackendEngine {
         }
 
         self.settings = settings.clone();
+        self.cached_config = None;
+        self.force_usb_refresh = true;
         self.sync_libraries(&settings, &game_folders, true);
 
         if self.updates_enabled_env && settings.automatic_update_checks {
@@ -1522,6 +1674,8 @@ impl BackendEngine {
                     .log(&format!("Pick Window save failed: {err}"), true);
                 self.push_tray("loading.png", &format!("Pick Window failed: {err}"));
             } else {
+                self.cached_config = None;
+                self.force_usb_refresh = true;
                 self.push_tray("loading.png", &format!("Added {target} at {rate} Hz"));
                 self.run_guarded_check(false);
                 if self.shared.settings_window_open.load(Ordering::Relaxed) {
@@ -1896,38 +2050,41 @@ impl BackendEngine {
             deadline = Some(deadline.map_or(rem, |d| d.min(rem)));
         }
 
-        // 2. Short post-transition settle re-check after WinEvent focus changes
+        // 2. Short one-shot post-transition settle re-check after WinEvent focus changes
         if let Some(settle) = self.foreground_settle_deadline {
             let rem = settle.saturating_duration_since(Instant::now());
             deadline = Some(deadline.map_or(rem, |d| d.min(rem)));
         }
 
-        // 3. Polling / recovery schedule
-        let foreground_mode =
-            self.detection_enabled && self.settings.detection_mode == DetectionMode::Foreground;
+        // 3. Polling / recovery schedule (zero periodic watchdogs on wireless CrazyLight!)
+        let interval = self
+            .settings
+            .polling_check_interval_ms
+            .max(crate::config::app_config::MIN_POLLING_CHECK_INTERVAL_MS);
+        let needs_running_poll = self.has_running_mode_rules
+            || self.settings.diagnostic_logging
+            || self.settings.detection_mode != DetectionMode::Foreground;
+        let display_or_session_inactive = self.session_locked || self.display_off;
+
         let poll_wait: Option<Duration> = if !self.detection_enabled && !self.turbo_automation_used
         {
             None
+        } else if display_or_session_inactive && self.last_verified_wireless_crazylight {
+            // Screen locked or display off and inactive rate verified: zero wakeups until unlock/on.
+            None
         } else if self.idle_policy.is_paused() {
-            // Wireless CrazyLight idle: keep zero USB/HID traffic, but still wake on a
-            // lightweight GetForegroundWindow() watchdog so missed focus hooks cannot strand
-            // the mouse on a stale polling rate.
-            if foreground_mode {
-                let cap = if self.foreground_cache.is_in_miss_grace() {
-                    FOREGROUND_MISS_RECHECK_INTERVAL
-                } else {
-                    FOREGROUND_WATCHDOG_INTERVAL
-                };
-                Some(cap)
+            // Wireless CrazyLight idle: zero periodic wakeups unless in the brief 1.5s miss-grace
+            // window or running-process/diagnostic polling is explicitly configured.
+            if self.foreground_cache.is_in_miss_grace() {
+                Some(FOREGROUND_MISS_RECHECK_INTERVAL)
+            } else if needs_running_poll {
+                Some(Duration::from_millis(interval))
             } else {
                 None
             }
-        } else if self.last_verified_wireless_crazylight
-            && !self.settings.diagnostic_logging
-            && self.settings.detection_mode == DetectionMode::Foreground
-        {
-            // Verified active wireless CrazyLight: wake at the earliest of idle boundary,
-            // battery due, or the lightweight zero-HID foreground watchdog.
+        } else if self.last_verified_wireless_crazylight && !needs_running_poll {
+            // Verified active wireless CrazyLight in pure foreground mode: sleep until the
+            // earliest of idle-pause boundary (10s after last input) or relaxed battery refresh.
             let now_mono = monotonic_ms(self.shared.start_instant);
             let now_epoch = epoch_ms();
             let last_input = self
@@ -1939,21 +2096,18 @@ impl BackendEngine {
             let until_idle = self
                 .idle_policy
                 .remaining_until_idle_ms(last_input, now_mono);
-            let until_batt = self.telemetry_reader.remaining_until_due_ms(now_epoch);
-            let fg_cap_ms = if self.foreground_cache.is_in_miss_grace() {
-                FOREGROUND_MISS_RECHECK_INTERVAL.as_millis() as u64
-            } else {
-                FOREGROUND_WATCHDOG_INTERVAL.as_millis() as u64
-            };
-            let ms = until_idle.min(until_batt).min(fg_cap_ms).max(50);
+            let until_batt = self.telemetry_reader.remaining_until_due_ms_with_interval(
+                now_epoch,
+                self.wireless_battery_interval_ms(),
+            );
+            let mut ms = until_idle.min(until_batt).max(50);
+            if self.foreground_cache.is_in_miss_grace() {
+                ms = ms.min(FOREGROUND_MISS_RECHECK_INTERVAL.as_millis() as u64);
+            }
             Some(Duration::from_millis(ms))
         } else {
             // Razer continuous verification (Synapse drift protection), wired CrazyLight,
             // running-process mode, diagnostic logging, or error recovery.
-            let interval = self
-                .settings
-                .polling_check_interval_ms
-                .max(crate::config::app_config::MIN_POLLING_CHECK_INTERVAL_MS);
             Some(Duration::from_millis(interval))
         };
 
@@ -1963,33 +2117,42 @@ impl BackendEngine {
         deadline
     }
 
-    fn lightweight_foreground_watchdog_needs_check(&self) -> bool {
+    fn settle_check_needed(&self) -> bool {
+        if self.session_locked || self.display_off {
+            return false;
+        }
         if self.foreground_cache.is_in_miss_grace() {
             return true;
-        }
-        if !self.idle_policy.is_paused() {
-            let now_mono = monotonic_ms(self.shared.start_instant);
-            let now_epoch = epoch_ms();
-            if self.telemetry_reader.is_due(now_epoch) {
-                return true;
-            }
-            let last_input = self
-                .activity_tracker
-                .lock()
-                .ok()
-                .and_then(|t| t.selected_mouse().map(|m| t.get_last_activity(Some(m))))
-                .unwrap_or(0);
-            if self
-                .idle_policy
-                .remaining_until_idle_ms(last_input, now_mono)
-                == 0
-            {
-                return true;
-            }
         }
         let observed = get_foreground_process_snapshot();
         let current_key = foreground_key(observed.as_ref());
         self.last_foreground_key.as_deref() != Some(current_key.as_str())
+    }
+
+    fn wireless_timeout_needs_check(&self) -> bool {
+        if self.foreground_cache.is_in_miss_grace() {
+            return true;
+        }
+        if self.session_locked || self.display_off || self.idle_policy.is_paused() {
+            return false;
+        }
+        let now_mono = monotonic_ms(self.shared.start_instant);
+        let now_epoch = epoch_ms();
+        if self
+            .telemetry_reader
+            .is_due_with_interval(now_epoch, self.wireless_battery_interval_ms())
+        {
+            return true;
+        }
+        let last_input = self
+            .activity_tracker
+            .lock()
+            .ok()
+            .and_then(|t| t.selected_mouse().map(|m| t.get_last_activity(Some(m))))
+            .unwrap_or(0);
+        self.idle_policy
+            .remaining_until_idle_ms(last_input, now_mono)
+            == 0
     }
 
     fn run_loop(mut self) {
@@ -2007,19 +2170,20 @@ impl BackendEngine {
             if let Some(settle) = self.foreground_settle_deadline {
                 if Instant::now() >= settle {
                     self.foreground_settle_deadline = None;
-                    if self.lightweight_foreground_watchdog_needs_check() {
+                    if self.settle_check_needed() {
                         need_check = true;
                     }
                 }
             }
 
             if timed_out {
-                let lightweight_mode = self.idle_policy.is_paused()
-                    || (self.last_verified_wireless_crazylight
-                        && !self.settings.diagnostic_logging
-                        && self.settings.detection_mode == DetectionMode::Foreground);
-                if lightweight_mode {
-                    if self.lightweight_foreground_watchdog_needs_check() {
+                let needs_running_poll = self.has_running_mode_rules
+                    || self.settings.diagnostic_logging
+                    || self.settings.detection_mode != DetectionMode::Foreground;
+                let pure_event_wireless =
+                    self.last_verified_wireless_crazylight && !needs_running_poll;
+                if pure_event_wireless || (self.idle_policy.is_paused() && !needs_running_poll) {
+                    if self.wireless_timeout_needs_check() {
                         need_check = true;
                     }
                 } else {
@@ -2030,33 +2194,82 @@ impl BackendEngine {
             for cmd in cmds {
                 match cmd {
                     WorkerCommand::ForegroundChanged { fallback_hwnd } => {
-                        if fallback_hwnd.is_some() {
-                            self.pending_fallback_hwnd = fallback_hwnd;
-                        }
-                        self.foreground_settle_deadline =
-                            Some(Instant::now() + FOREGROUND_SETTLE_DELAY);
-                        need_check = true;
-                    }
-                    WorkerCommand::DeviceChanged => {
-                        need_check = true;
-                    }
-                    WorkerCommand::RawMouse(ev) => {
-                        let now_mono = monotonic_ms(self.shared.start_instant);
-                        let trigger = self
-                            .activity_tracker
-                            .lock()
-                            .map(|mut t| t.handle_raw_event(&ev, now_mono))
-                            .unwrap_or(false);
-                        if trigger {
+                        if !(self.session_locked || self.display_off) {
+                            if fallback_hwnd.is_some() {
+                                self.pending_fallback_hwnd = fallback_hwnd;
+                            }
+                            self.foreground_settle_deadline =
+                                Some(Instant::now() + FOREGROUND_SETTLE_DELAY);
                             need_check = true;
                         }
                     }
+                    WorkerCommand::DeviceChanged => {
+                        self.force_usb_refresh = true;
+                        self.verified_wireless_state = None;
+                        need_check = true;
+                    }
+                    WorkerCommand::SessionLocked(locked) => {
+                        if self.session_locked != locked {
+                            self.session_locked = locked;
+                            if !locked {
+                                self.foreground_cache.clear();
+                                self.force_usb_refresh = true;
+                            } else {
+                                self.foreground_settle_deadline = None;
+                            }
+                            need_check = true;
+                        }
+                    }
+                    WorkerCommand::DisplayOff(off) => {
+                        if self.display_off != off {
+                            self.display_off = off;
+                            if !off {
+                                self.foreground_cache.clear();
+                                self.force_usb_refresh = true;
+                            } else {
+                                self.foreground_settle_deadline = None;
+                            }
+                            need_check = true;
+                        }
+                    }
+                    WorkerCommand::SystemSuspending => {
+                        close_all_native_hid_output_handles();
+                    }
+                    WorkerCommand::RawMouse(ev) => match ev {
+                        RawMouseEvent::Mouse { .. } => {
+                            // Activity timestamp was already recorded on the UI thread before waking us.
+                            need_check = true;
+                        }
+                        RawMouseEvent::DeviceChange => {
+                            let now_mono = monotonic_ms(self.shared.start_instant);
+                            let _ = self
+                                .activity_tracker
+                                .lock()
+                                .map(|mut t| t.handle_raw_event(&ev, now_mono));
+                            self.force_usb_refresh = true;
+                            self.verified_wireless_state = None;
+                            need_check = true;
+                        }
+                        RawMouseEvent::Ready | RawMouseEvent::InputHeartbeat { .. } => {
+                            let now_mono = monotonic_ms(self.shared.start_instant);
+                            let trigger = self
+                                .activity_tracker
+                                .lock()
+                                .map(|mut t| t.handle_raw_event(&ev, now_mono))
+                                .unwrap_or(false);
+                            if trigger {
+                                need_check = true;
+                            }
+                        }
+                    },
                     WorkerCommand::ToggleDetection(enabled) => {
                         self.detection_enabled = enabled;
+                        self.force_usb_refresh = true;
                         need_check = true;
                     }
                     WorkerCommand::SettingsWindowOpen(open) => {
                         if open {
+                            self.force_usb_refresh = true;
                             need_check = true;
                         }
                     }
@@ -2124,10 +2337,17 @@ pub fn run_native_app() -> i32 {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
 
-    use windows::core::PCWSTR;
+    use windows::core::{GUID, PCWSTR};
     use windows::Win32::Devices::HumanInterfaceDevice::HidD_GetHidGuid;
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Power::{
+        RegisterPowerSettingNotification, UnregisterPowerSettingNotification, HPOWERNOTIFY,
+        POWERBROADCAST_SETTING,
+    };
+    use windows::Win32::System::RemoteDesktop::{
+        WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+    };
     use windows::Win32::UI::HiDpi::{
         SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
@@ -2135,10 +2355,15 @@ pub fn run_native_app() -> i32 {
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
         GetSystemMetrics, PostQuitMessage, RegisterClassExW, RegisterDeviceNotificationW,
         TranslateMessage, UnregisterDeviceNotification, DBT_DEVICEARRIVAL,
-        DBT_DEVICEREMOVECOMPLETE, DBT_DEVTYP_DEVICEINTERFACE, DEV_BROADCAST_DEVICEINTERFACE_W,
-        HDEVNOTIFY, MSG, REGISTER_NOTIFICATION_FLAGS, SM_CXSMICON, WM_DEVICECHANGE, WM_HOTKEY,
-        WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSEXW,
+        DBT_DEVICEREMOVECOMPLETE, DBT_DEVTYP_DEVICEINTERFACE, DEVICE_NOTIFY_WINDOW_HANDLE,
+        DEV_BROADCAST_DEVICEINTERFACE_W, HDEVNOTIFY, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND,
+        PBT_POWERSETTINGCHANGE, REGISTER_NOTIFICATION_FLAGS, SM_CXSMICON, WM_DEVICECHANGE,
+        WM_HOTKEY, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP,
+        WM_WTSSESSION_CHANGE, WNDCLASSEXW, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
     };
+
+    const GUID_CONSOLE_DISPLAY_STATE: GUID =
+        GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47);
 
     use crate::hardware::raw_input::{handle_wm_input, register_raw_mouse_input};
     use crate::platform::hotkey::{
@@ -2232,8 +2457,11 @@ pub fn run_native_app() -> i32 {
         store: Mutex::new(store),
         libraries: Mutex::new(Vec::new()),
         scanned_games: Mutex::new(Vec::new()),
+        activity_tracker: Arc::new(Mutex::new(MouseActivityTracker::new())),
         settings_window_open: AtomicBool::new(false),
         picking_window: AtomicBool::new(false),
+        worker_wants_mouse_wake: AtomicBool::new(true),
+        session_or_display_inactive: AtomicBool::new(false),
         worker_signal: Arc::clone(&worker_signal),
         ui_hwnd: Mutex::new(0),
         settings_hwnd: Mutex::new(0),
@@ -2275,6 +2503,8 @@ pub fn run_native_app() -> i32 {
         progress_hwnd: Option<HWND>,
         changelog_hwnd: Option<HWND>,
         dev_notify: HDEVNOTIFY,
+        power_notify: Option<HPOWERNOTIFY>,
+        wts_registered: bool,
     }
 
     thread_local! {
@@ -2679,7 +2909,34 @@ pub fn run_native_app() -> i32 {
                     let st = b.as_mut()?;
                     let now_ms = monotonic_ms(st.shared.start_instant);
                     let ev = handle_wm_input(lparam, &mut st.raw_filter, now_ms)?;
-                    Some((Arc::clone(&st.shared), ev))
+                    let (raw_triggered, mouse_changed, was_suppressed) =
+                        if let Ok(mut tracker) = st.shared.activity_tracker.lock() {
+                            let prev_selected = tracker.selected_mouse().cloned();
+                            let was_suppressed = match &ev {
+                                RawMouseEvent::Mouse {
+                                    identity: Some(id), ..
+                                } => tracker.is_presentation_suppressed(id),
+                                _ => false,
+                            };
+                            let triggered = tracker.handle_raw_event(&ev, now_ms);
+                            let changed = tracker.selected_mouse() != prev_selected.as_ref();
+                            (triggered, changed, was_suppressed)
+                        } else {
+                            (false, false, false)
+                        };
+                    let screen_inactive = st
+                        .shared
+                        .session_or_display_inactive
+                        .load(Ordering::Relaxed);
+                    let wants_wake = st.shared.worker_wants_mouse_wake.load(Ordering::Relaxed);
+                    if raw_triggered
+                        && !screen_inactive
+                        && (mouse_changed || was_suppressed || wants_wake)
+                    {
+                        Some((Arc::clone(&st.shared), ev))
+                    } else {
+                        None
+                    }
                 });
                 if let Some((shared, ev)) = maybe_post {
                     shared.post_worker(WorkerCommand::RawMouse(ev));
@@ -2688,14 +2945,54 @@ pub fn run_native_app() -> i32 {
             }
             WM_INPUT_DEVICE_CHANGE => {
                 let shared = DAEMON_STATE.with(|slot| {
-                    slot.try_borrow()
-                        .ok()
-                        .and_then(|b| b.as_ref().map(|st| Arc::clone(&st.shared)))
+                    let mut b = slot.try_borrow_mut().ok()?;
+                    let st = b.as_mut()?;
+                    st.raw_filter.clear_device_cache();
+                    Some(Arc::clone(&st.shared))
                 });
                 if let Some(shared) = shared {
                     shared.post_worker(WorkerCommand::RawMouse(RawMouseEvent::DeviceChange));
                 }
                 LRESULT(0)
+            }
+            WM_WTSSESSION_CHANGE => {
+                let code = wparam.0 as u32;
+                if code == WTS_SESSION_LOCK || code == WTS_SESSION_UNLOCK {
+                    let shared = DAEMON_STATE.with(|slot| {
+                        slot.try_borrow()
+                            .ok()
+                            .and_then(|b| b.as_ref().map(|st| Arc::clone(&st.shared)))
+                    });
+                    if let Some(shared) = shared {
+                        shared.post_worker(WorkerCommand::SessionLocked(code == WTS_SESSION_LOCK));
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_POWERBROADCAST => {
+                let code = wparam.0 as u32;
+                let shared = DAEMON_STATE.with(|slot| {
+                    slot.try_borrow()
+                        .ok()
+                        .and_then(|b| b.as_ref().map(|st| Arc::clone(&st.shared)))
+                });
+                if let Some(shared) = shared {
+                    if code == PBT_POWERSETTINGCHANGE && lparam.0 != 0 {
+                        let pbs = lparam.0 as *const POWERBROADCAST_SETTING;
+                        if (*pbs).PowerSetting == GUID_CONSOLE_DISPLAY_STATE
+                            && (*pbs).DataLength >= 4
+                        {
+                            let state =
+                                std::ptr::read_unaligned((*pbs).Data.as_ptr() as *const u32);
+                            shared.post_worker(WorkerCommand::DisplayOff(state == 0));
+                        }
+                    } else if code == PBT_APMSUSPEND {
+                        shared.post_worker(WorkerCommand::SystemSuspending);
+                    } else if code == PBT_APMRESUMEAUTOMATIC {
+                        shared.post_worker(WorkerCommand::DeviceChanged);
+                    }
+                }
+                LRESULT(1)
             }
             WM_DEVICECHANGE => {
                 let code = wparam.0 as u32;
@@ -2870,7 +3167,7 @@ pub fn run_native_app() -> i32 {
 
     let raw_ok = register_raw_mouse_input(daemon_hwnd).is_ok();
 
-    // Register HID device arrival/removal notifications
+    // Register HID device arrival/removal, session lock/unlock, and display power notifications
     let dev_notify = unsafe {
         let mut filter = DEV_BROADCAST_DEVICEINTERFACE_W {
             dbcc_size: std::mem::size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32,
@@ -2880,11 +3177,22 @@ pub fn run_native_app() -> i32 {
             dbcc_name: [0],
         };
         RegisterDeviceNotificationW(
-            windows::Win32::Foundation::HANDLE(daemon_hwnd.0),
+            HANDLE(daemon_hwnd.0),
             &mut filter as *mut _ as *const _,
             REGISTER_NOTIFICATION_FLAGS(0),
         )
         .unwrap_or_default()
+    };
+
+    let wts_registered =
+        unsafe { WTSRegisterSessionNotification(daemon_hwnd, NOTIFY_FOR_THIS_SESSION) }.is_ok();
+    let power_notify = unsafe {
+        RegisterPowerSettingNotification(
+            HANDLE(daemon_hwnd.0),
+            &GUID_CONSOLE_DISPLAY_STATE,
+            DEVICE_NOTIFY_WINDOW_HANDLE,
+        )
+        .ok()
     };
 
     DAEMON_STATE.with(|slot| {
@@ -2899,6 +3207,8 @@ pub fn run_native_app() -> i32 {
             progress_hwnd: None,
             changelog_hwnd: None,
             dev_notify,
+            power_notify,
+            wts_registered,
         });
     });
 
@@ -2952,6 +3262,16 @@ pub fn run_native_app() -> i32 {
             if !st.dev_notify.0.is_null() {
                 unsafe {
                     let _ = UnregisterDeviceNotification(st.dev_notify);
+                }
+            }
+            if let Some(pn) = st.power_notify.take() {
+                unsafe {
+                    let _ = UnregisterPowerSettingNotification(pn);
+                }
+            }
+            if st.wts_registered {
+                unsafe {
+                    let _ = WTSUnRegisterSessionNotification(daemon_hwnd);
                 }
             }
         }

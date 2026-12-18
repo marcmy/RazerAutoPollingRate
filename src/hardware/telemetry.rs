@@ -5,6 +5,9 @@ use crate::hardware::pulsar_battery::{PersistedBatteryEntry, PulsarBatteryEstima
 use crate::hardware::runtime::MouseBackend;
 
 pub const BATTERY_REFRESH_MS: i64 = 60_000;
+/// Relaxed background battery refresh cadence (5 minutes) while operating wirelessly
+/// with Settings closed, reducing wireless RF queries by 5x while preserving calibration.
+pub const WIRELESS_BACKGROUND_BATTERY_REFRESH_MS: i64 = 5 * 60_000;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MouseTelemetry {
@@ -85,20 +88,37 @@ impl MouseTelemetryReader {
     }
 
     pub fn is_due(&self, now_ms: i64) -> bool {
+        self.is_due_with_interval(now_ms, self.refresh_ms)
+    }
+
+    pub fn is_due_with_interval(&self, now_ms: i64, refresh_ms: i64) -> bool {
         match self.checked_at_ms {
             None => true,
-            Some(prev) => now_ms - prev >= self.refresh_ms,
+            Some(prev) => now_ms - prev >= refresh_ms,
         }
     }
 
     pub fn remaining_until_due_ms(&self, now_ms: i64) -> u64 {
+        self.remaining_until_due_ms_with_interval(now_ms, self.refresh_ms)
+    }
+
+    pub fn remaining_until_due_ms_with_interval(&self, now_ms: i64, refresh_ms: i64) -> u64 {
         match self.checked_at_ms {
             None => 0,
-            Some(prev) => (self.refresh_ms - (now_ms - prev)).max(0) as u64,
+            Some(prev) => (refresh_ms - (now_ms - prev)).max(0) as u64,
         }
     }
 
     pub fn read(&mut self, backend: &mut dyn MouseBackend, now_ms: i64) -> MouseTelemetry {
+        self.read_with_interval(backend, now_ms, self.refresh_ms)
+    }
+
+    pub fn read_with_interval(
+        &mut self,
+        backend: &mut dyn MouseBackend,
+        now_ms: i64,
+        refresh_ms: i64,
+    ) -> MouseTelemetry {
         if !backend.capabilities().battery {
             self.reset();
             return MouseTelemetry::default();
@@ -115,11 +135,11 @@ impl MouseTelemetryReader {
         );
 
         let key_changed = self.cache_key.as_deref() != Some(key.as_str());
-        if !key_changed && !self.is_due(now_ms) {
+        if !key_changed && !self.is_due_with_interval(now_ms, refresh_ms) {
             return self.cached.clone();
         }
 
-        // Stamp checked_at_ms BEFORE calling the device so errors back off for 60s.
+        // Stamp checked_at_ms BEFORE calling the device so errors back off for `refresh_ms`.
         self.cache_key = Some(key.clone());
         self.checked_at_ms = Some(now_ms);
 

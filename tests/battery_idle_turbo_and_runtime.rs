@@ -25,7 +25,10 @@ use razerautopollingrate::hardware::runtime::{
     retry_immediately, select_preferred_mouse_backend, BackendCapabilities, BackendError,
     CheckGuard, DeviceRuntimeInfo, GuardRunResult, MouseBackend,
 };
-use razerautopollingrate::hardware::telemetry::{format_mouse_telemetry, MouseTelemetryReader};
+use razerautopollingrate::hardware::telemetry::{
+    format_mouse_telemetry, MouseTelemetryReader, BATTERY_REFRESH_MS,
+    WIRELESS_BACKGROUND_BATTERY_REFRESH_MS,
+};
 use razerautopollingrate::hardware::turbo::{apply_turbo_mode, supports_turbo_mode};
 use razerautopollingrate::hardware::win_usb_enum::UsbDeviceSummary;
 use razerautopollingrate::platform::single_instance::acquire_single_instance_with;
@@ -1232,4 +1235,128 @@ fn mouse_idle_integration_one_hour_pause_continuous_battery_wake_and_fallback_on
         }
     }
     assert_eq!(warnings, 1);
+}
+
+#[test]
+fn telemetry_reader_supports_five_minute_wireless_background_interval() {
+    struct WirelessBattMock {
+        calls: usize,
+        info: DeviceRuntimeInfo,
+    }
+    impl MouseBackend for WirelessBattMock {
+        fn id(&self) -> &'static str {
+            "pulsar-x2-crazylight"
+        }
+        fn name(&self) -> Option<&str> {
+            Some("Pulsar X2 CrazyLight")
+        }
+        fn connection(&self) -> Option<ConnectionKind> {
+            Some(ConnectionKind::Wireless)
+        }
+        fn can_write(&self) -> bool {
+            true
+        }
+        fn supported_rates(&self) -> &[u32] {
+            &[125, 1000, 4000]
+        }
+        fn is_8k_compatible(&self) -> bool {
+            true
+        }
+        fn capabilities(&self) -> BackendCapabilities {
+            BackendCapabilities {
+                turbo_mode: true,
+                battery: true,
+            }
+        }
+        fn device_info(&self) -> &DeviceRuntimeInfo {
+            &self.info
+        }
+        fn discover(&mut self) -> Result<(), BackendError> {
+            Ok(())
+        }
+        fn open(&mut self) -> Result<(), BackendError> {
+            Ok(())
+        }
+        fn close(&mut self) {}
+        fn get_polling_rate(&mut self) -> Result<u32, BackendError> {
+            Ok(125)
+        }
+        fn set_polling_rate(&mut self, r: u32) -> Result<u32, BackendError> {
+            Ok(r)
+        }
+        fn get_battery_status(&mut self) -> Result<BatteryReply, BackendError> {
+            self.calls += 1;
+            Ok(BatteryReply {
+                battery_percent: 80,
+                charging: false,
+                voltage_mv: Some(4020),
+                battery_id: Some("1bcbc4".into()),
+            })
+        }
+    }
+
+    let mut mock = WirelessBattMock {
+        calls: 0,
+        info: DeviceRuntimeInfo {
+            vendor_id: CRAZYLIGHT_VENDOR_ID,
+            product_id: CRAZYLIGHT_WIRELESS_PID,
+            ..Default::default()
+        },
+    };
+    let mut reader = MouseTelemetryReader::new(None, |_| {});
+    let _ = reader.read_with_interval(&mut mock, 0, WIRELESS_BACKGROUND_BATTERY_REFRESH_MS);
+    assert_eq!(mock.calls, 1);
+
+    // Still cached at 60s and 299.9s under the 5-minute wireless background cadence
+    assert!(!reader.is_due_with_interval(60_000, WIRELESS_BACKGROUND_BATTERY_REFRESH_MS));
+    assert_eq!(
+        reader.remaining_until_due_ms_with_interval(60_000, WIRELESS_BACKGROUND_BATTERY_REFRESH_MS),
+        240_000
+    );
+    let _ = reader.read_with_interval(&mut mock, 299_999, WIRELESS_BACKGROUND_BATTERY_REFRESH_MS);
+    assert_eq!(mock.calls, 1);
+
+    // Refreshes at 300_000 ms (5 minutes)
+    assert!(reader.is_due_with_interval(300_000, WIRELESS_BACKGROUND_BATTERY_REFRESH_MS));
+    let _ = reader.read_with_interval(&mut mock, 300_000, WIRELESS_BACKGROUND_BATTERY_REFRESH_MS);
+    assert_eq!(mock.calls, 2);
+
+    // Switching back to 60s cadence (e.g., Settings opened or cable attached) refreshes at +60s
+    assert!(reader.is_due_with_interval(360_000, BATTERY_REFRESH_MS));
+    let _ = reader.read_with_interval(&mut mock, 360_000, BATTERY_REFRESH_MS);
+    assert_eq!(mock.calls, 3);
+}
+
+#[test]
+fn raw_mouse_filter_process_packet_with_identity_and_cache_clear() {
+    let mut filter = RawMouseFilter::new();
+    let cl_path = r"\\?\HID#VID_3710&PID_5406&MI_00#1";
+    let cl_id = classify_known_mouse(CRAZYLIGHT_VENDOR_ID, CRAZYLIGHT_WIRELESS_PID, None);
+
+    assert!(filter
+        .process_packet_with_identity(cl_path, cl_id.as_ref(), 2, 0, 100)
+        .is_none());
+    let activated = filter.process_packet_with_identity(cl_path, cl_id.as_ref(), 1, 0, 120);
+    assert!(matches!(
+        activated,
+        Some(RawMouseEvent::Mouse {
+            identity: Some(_),
+            ..
+        })
+    ));
+    // Continuous motion (< 250ms gaps) stays quiet until 1000ms heartbeat
+    for ts in [300u64, 500, 700, 900, 1100] {
+        assert!(filter
+            .process_packet_with_identity(cl_path, cl_id.as_ref(), 5, 0, ts)
+            .is_none());
+    }
+    let hb = filter.process_packet_with_identity(cl_path, cl_id.as_ref(), 5, 0, 1200);
+    assert!(matches!(
+        hb,
+        Some(RawMouseEvent::InputHeartbeat {
+            identity: Some(_),
+            ..
+        })
+    ));
+    filter.clear_device_cache();
 }
