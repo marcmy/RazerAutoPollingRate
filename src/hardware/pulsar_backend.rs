@@ -487,7 +487,12 @@ impl MouseBackend for PulsarCrazyLightBackend<'_> {
     }
 
     fn get_polling_rate(&mut self) -> Result<u32, BackendError> {
-        let bytes = self.read_memory(POLLING_RATE_ADDRESS, 1)?;
+        // Read 2 bytes (rate code + 0x55 complement) to match Pulsar Bibimbap's
+        // `di(pt.ReportRate, 2)`. Windows broadcasts Col05 interrupt-IN reports to
+        // all open HID listeners; Bibimbap only refreshes its UI (`wi()`) when
+        // `addr == 0x0000 && len == 2`, whereas a 1-byte read mutates its local
+        // flash mirror without refreshing the UI until a later 2-byte Turbo read.
+        let bytes = self.read_memory(POLLING_RATE_ADDRESS, 2)?;
         let rate = decode_polling_rate(bytes[0]).ok_or_else(|| {
             BackendError::Protocol(format!(
                 "CrazyLight returned unknown polling-rate value 0x{:02x}",
