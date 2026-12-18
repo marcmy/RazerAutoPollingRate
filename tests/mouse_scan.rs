@@ -1746,3 +1746,517 @@ fn one_reply_to_other_software_cannot_teach_an_index() {
     ));
     assert_hidpp_ended(&hid, &mut io, col, 1);
 }
+
+// ============================================================================
+// Razer and Pulsar reads
+// ============================================================================
+
+use razerautopollingrate::hardware::pulsar_protocol::calculate_checksum;
+use razerautopollingrate::hardware::scan::{pulsar, razer, ProbeOutcome, ProbeResult, Protocol};
+
+/// The report ID, transaction ID, three zero bytes, data size, command class and command ID.
+const C0_REQUEST: [u8; 9] = [0x00, 0x00, 0x1F, 0x00, 0x00, 0x00, 0x01, 0x00, 0xC0];
+const CLASSIC_REQUEST: [u8; 9] = [0x00, 0x00, 0x1F, 0x00, 0x00, 0x00, 0x02, 0x00, 0x8E];
+const OK: u8 = 2;
+const BUSY: u8 = 1;
+const NOT_SUPPORTED: u8 = 5;
+
+/// A Razer mouse whose collections each carry the 91-byte feature report.
+fn razer_target(collections: usize) -> ScanTarget {
+    let collections = (0..collections as u8)
+        .map(|mi| {
+            let mut c = collection(&mouse_path(0x1532, 0x00AA, mi, "7&1"), Some(mi), None, 1, 2);
+            c.feature_len = 91;
+            c.feature_ids = vec![0x00];
+            c
+        })
+        .collect();
+    target(0x1532, 0x00AA, "R1", collections)
+}
+
+/// What the mouse returns for a feature read: the report ID, then the 90-byte report.
+fn razer_reply(status: u8, class: u8, id: u8, value: u8) -> Vec<u8> {
+    let mut report = get_razer_report(0x1F, class, id, 1, 0, value).to_vec();
+    report[0] = status;
+    report[88] = report[2..88].iter().fold(0, |crc, byte| crc ^ byte);
+    [&[0x00], report.as_slice()].concat()
+}
+
+fn run_razer(t: &ScanTarget, hid: &ScriptedHid) -> Vec<ProbeResult> {
+    razer::probe(&mut guarded(hid, t), t).unwrap()
+}
+
+/// The command ID of each feature report sent.
+fn sent_commands(hid: &ScriptedHid) -> Vec<u8> {
+    hid.sent().iter().map(|request| request[8]).collect()
+}
+
+fn outcomes(results: &[ProbeResult]) -> Vec<ProbeOutcome> {
+    results.iter().map(|r| r.outcome.clone()).collect()
+}
+
+#[test]
+fn razer_current_command_reads_each_rate() {
+    let rates = [
+        (0x01, 8000),
+        (0x02, 4000),
+        (0x04, 2000),
+        (0x08, 1000),
+        (0x10, 500),
+        (0x20, 250),
+        (0x40, 125),
+    ];
+    std::thread::scope(|scope| {
+        for (byte, hz) in rates {
+            scope.spawn(move || {
+                let t = razer_target(1);
+                let hid = fake(&t);
+                let reply = razer_reply(OK, 0x00, 0xC0, byte);
+                hid.on_feature(&C0_REQUEST, &reply);
+
+                let results = run_razer(&t, &hid);
+
+                assert_eq!(results.len(), 1, "byte {byte:#04X}");
+                let result = &results[0];
+                assert_eq!(result.outcome, ProbeOutcome::Rate { hz });
+                assert_eq!(result.protocol, Protocol::RazerHyperPolling);
+                assert_eq!((result.interface, result.collection), (Some(0), None));
+                assert_eq!(result.replies, vec![reply]);
+                assert!(result.tested_on_hardware && result.app_has_code);
+                assert!(result.hidpp.is_none());
+                // The classic command is only for mice that gave no rate.
+                assert_eq!(sent_commands(&hid), vec![0xC0]);
+            });
+        }
+    });
+}
+
+#[test]
+fn razer_classic_command_reads_milliseconds() {
+    let cases = [
+        (8, ProbeOutcome::Rate { hz: 125 }),
+        (4, ProbeOutcome::Rate { hz: 250 }),
+        (2, ProbeOutcome::Rate { hz: 500 }),
+        (1, ProbeOutcome::Rate { hz: 1000 }),
+        (3, ProbeOutcome::Unexpected),
+        (0, ProbeOutcome::Unexpected),
+    ];
+    std::thread::scope(|scope| {
+        for (ms, expected) in cases {
+            scope.spawn(move || {
+                let t = razer_target(1);
+                let hid = fake(&t);
+                hid.on_feature(&C0_REQUEST, &razer_reply(NOT_SUPPORTED, 0x00, 0xC0, 0));
+                hid.on_feature(&CLASSIC_REQUEST, &razer_reply(OK, 0x00, 0x8E, ms));
+
+                let results = run_razer(&t, &hid);
+
+                assert_eq!(results.len(), 2, "{ms} ms");
+                assert_eq!(results[0].outcome, ProbeOutcome::NotSupported);
+                assert_eq!(results[1].outcome, expected, "{ms} ms");
+                assert_eq!(results[1].protocol, Protocol::RazerClassic);
+                assert!(!results[1].app_has_code && !results[1].tested_on_hardware);
+            });
+        }
+    });
+}
+
+#[test]
+fn razer_unknown_rate_byte_is_unexpected_never_a_rate() {
+    for byte in [0x00, 0x03, 0x80, 0xFF] {
+        let t = razer_target(1);
+        let hid = fake(&t);
+        hid.on_feature(&C0_REQUEST, &razer_reply(OK, 0x00, 0xC0, byte));
+        hid.on_feature(&CLASSIC_REQUEST, &razer_reply(NOT_SUPPORTED, 0x00, 0x8E, 0));
+
+        let results = run_razer(&t, &hid);
+
+        assert_eq!(
+            outcomes(&results),
+            vec![ProbeOutcome::Unexpected, ProbeOutcome::NotSupported],
+            "byte {byte:#04X}"
+        );
+    }
+}
+
+/// Razer's own software can answer another command at the same moment, and its report echoes that
+/// command. It must never be read as a rate.
+#[test]
+fn razer_reply_for_another_command_is_not_accepted() {
+    let t = razer_target(1);
+    let hid = fake(&t);
+    // Rate bytes that would be valid for our own command.
+    let theirs_c0 = razer_reply(OK, 0x00, 0x84, 0x08);
+    let theirs_classic = razer_reply(OK, 0x00, 0x84, 0x01);
+    hid.on_feature(&C0_REQUEST, &theirs_c0);
+    hid.on_feature(&CLASSIC_REQUEST, &theirs_classic);
+
+    let results = run_razer(&t, &hid);
+
+    assert_eq!(
+        outcomes(&results),
+        vec![ProbeOutcome::Unexpected, ProbeOutcome::Unexpected]
+    );
+    assert_eq!(results[0].replies, vec![theirs_c0]);
+    assert_eq!(results[1].replies, vec![theirs_classic]);
+    // Three sends per command, and no more.
+    assert_eq!(
+        sent_commands(&hid),
+        vec![0xC0, 0xC0, 0xC0, 0x8E, 0x8E, 0x8E]
+    );
+
+    // The same command ID in another command class is another command too.
+    let t = razer_target(1);
+    let hid = fake(&t);
+    hid.on_feature(&C0_REQUEST, &razer_reply(OK, 0x04, 0xC0, 0x08));
+    hid.on_feature(&CLASSIC_REQUEST, &razer_reply(NOT_SUPPORTED, 0x00, 0x8E, 0));
+    assert_eq!(run_razer(&t, &hid)[0].outcome, ProbeOutcome::Unexpected);
+}
+
+#[test]
+fn razer_other_software_answering_once_does_not_stop_a_later_answer() {
+    let t = razer_target(1);
+    let hid = fake(&t);
+    hid.on_feature_in_turn(
+        &C0_REQUEST,
+        vec![
+            razer_reply(OK, 0x00, 0x84, 0x01),
+            razer_reply(OK, 0x00, 0xC0, 0x10),
+        ],
+    );
+
+    let results = run_razer(&t, &hid);
+
+    assert_eq!(outcomes(&results), vec![ProbeOutcome::Rate { hz: 500 }]);
+    assert_eq!(results[0].replies.len(), 2);
+    assert_eq!(sent_commands(&hid), vec![0xC0, 0xC0]);
+}
+
+#[test]
+fn razer_bad_checksum_and_not_supported_are_distinguished() {
+    let t = razer_target(1);
+    let hid = fake(&t);
+    let mut corrupt = razer_reply(OK, 0x00, 0xC0, 0x08);
+    corrupt[89] ^= 0xFF;
+    hid.on_feature(&C0_REQUEST, &corrupt);
+    hid.on_feature(&CLASSIC_REQUEST, &razer_reply(NOT_SUPPORTED, 0x00, 0x8E, 0));
+
+    let results = run_razer(&t, &hid);
+
+    assert_eq!(
+        outcomes(&results),
+        vec![ProbeOutcome::Unexpected, ProbeOutcome::NotSupported]
+    );
+    assert_eq!(results[0].replies, vec![corrupt]);
+    // A refusal is final. A reply that fails its checks is sent for again.
+    assert_eq!(sent_commands(&hid), vec![0xC0, 0xC0, 0xC0, 0x8E]);
+}
+
+#[test]
+fn razer_reply_of_the_wrong_shape_is_unexpected() {
+    let valid = razer_reply(OK, 0x00, 0xC0, 0x08);
+    let mut other_report_id = valid.clone();
+    other_report_id[0] = 0x05;
+    for reply in [
+        valid[..90].to_vec(),
+        other_report_id,
+        razer_reply(7, 0x00, 0xC0, 8),
+    ] {
+        let t = razer_target(1);
+        let hid = fake(&t);
+        hid.on_feature(&C0_REQUEST, &reply);
+        hid.on_feature(&CLASSIC_REQUEST, &razer_reply(NOT_SUPPORTED, 0x00, 0x8E, 0));
+        assert_eq!(run_razer(&t, &hid)[0].outcome, ProbeOutcome::Unexpected);
+    }
+}
+
+#[test]
+fn razer_busy_status_is_read_again() {
+    let t = razer_target(1);
+    let hid = fake(&t);
+    let (busy, ready) = (
+        razer_reply(BUSY, 0x00, 0xC0, 0),
+        razer_reply(OK, 0x00, 0xC0, 0x08),
+    );
+    hid.on_feature_in_turn(&C0_REQUEST, vec![busy.clone(), busy.clone(), ready.clone()]);
+
+    let results = run_razer(&t, &hid);
+
+    assert_eq!(outcomes(&results), vec![ProbeOutcome::Rate { hz: 1000 }]);
+    assert_eq!(results[0].replies, vec![busy, ready]);
+    // Read again, not sent again.
+    assert_eq!(sent_commands(&hid), vec![0xC0]);
+}
+
+#[test]
+fn razer_mouse_that_stays_busy_is_read_a_bounded_number_of_times() {
+    let t = razer_target(1);
+    let hid = fake(&t);
+    hid.on_feature(&C0_REQUEST, &razer_reply(BUSY, 0x00, 0xC0, 0));
+    hid.on_feature(&CLASSIC_REQUEST, &razer_reply(NOT_SUPPORTED, 0x00, 0x8E, 0));
+    let started = Instant::now();
+
+    let results = run_razer(&t, &hid);
+
+    assert!(matches!(results[0].outcome, ProbeOutcome::Answered { .. }));
+    assert_eq!(results[1].outcome, ProbeOutcome::NotSupported);
+    assert_eq!(sent_commands(&hid), vec![0xC0, 0x8E]);
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn razer_tries_the_current_command_everywhere_before_the_classic_one() {
+    let t = razer_target(2);
+    let hid = fake(&t);
+    hid.on_feature(&C0_REQUEST, &razer_reply(NOT_SUPPORTED, 0x00, 0xC0, 0));
+    hid.on_feature_in_turn(
+        &CLASSIC_REQUEST,
+        vec![
+            razer_reply(NOT_SUPPORTED, 0x00, 0x8E, 0),
+            razer_reply(OK, 0x00, 0x8E, 2),
+        ],
+    );
+
+    let results = run_razer(&t, &hid);
+
+    assert_eq!(
+        outcomes(&results),
+        vec![
+            ProbeOutcome::NotSupported,
+            ProbeOutcome::NotSupported,
+            ProbeOutcome::NotSupported,
+            ProbeOutcome::Rate { hz: 500 },
+        ]
+    );
+    assert_eq!(
+        results.iter().map(|r| r.interface).collect::<Vec<_>>(),
+        vec![Some(0), Some(1), Some(0), Some(1)]
+    );
+    assert_eq!(sent_commands(&hid), vec![0xC0, 0xC0, 0x8E, 0x8E]);
+}
+
+#[test]
+fn razer_stops_at_the_first_collection_with_a_rate() {
+    let t = razer_target(2);
+    let hid = fake(&t);
+    hid.on_feature(&C0_REQUEST, &razer_reply(OK, 0x00, 0xC0, 0x20));
+
+    let results = run_razer(&t, &hid);
+
+    assert_eq!(outcomes(&results), vec![ProbeOutcome::Rate { hz: 250 }]);
+    assert_eq!(sent_commands(&hid), vec![0xC0]);
+}
+
+#[test]
+fn razer_skips_collections_that_cannot_carry_the_report() {
+    let mut t = razer_target(2);
+    t.collections[0].feature_len = 90;
+    t.collections[1].read_error = Some(5);
+    let hid = fake(&t);
+
+    assert!(run_razer(&t, &hid).is_empty());
+    assert_untouched(&hid);
+}
+
+#[test]
+fn razer_cancel_and_unplug_end_the_scan_but_other_errors_do_not() {
+    let t = razer_target(1);
+
+    let hid = fake(&t);
+    let cancel = CancelFlag::default();
+    cancel.cancel();
+    let result = razer::probe(&mut GuardedIo::new(&hid, &t, cancel), &t);
+    assert_eq!(result, Err(ScanIoError::Cancelled));
+    assert_untouched(&hid);
+
+    let hid = fake(&t);
+    hid.fail_with(1167);
+    assert_eq!(
+        razer::probe(&mut guarded(&hid, &t), &t),
+        Err(ScanIoError::Unplugged)
+    );
+
+    let hid = fake(&t);
+    hid.fail_with(5);
+    let results = run_razer(&t, &hid);
+    assert_eq!(results.len(), 2);
+    assert!(results
+        .iter()
+        .all(|r| matches!(r.outcome, ProbeOutcome::Failed { .. })));
+}
+
+#[test]
+fn razer_read_failure_is_reported_as_failed_not_a_rate() {
+    // The fake has no scripted reply, so the read fails.
+    let t = razer_target(1);
+    let hid = fake(&t);
+
+    let results = run_razer(&t, &hid);
+
+    assert!(results
+        .iter()
+        .all(|r| matches!(r.outcome, ProbeOutcome::Failed { .. })));
+    assert_eq!(sent_commands(&hid), vec![0xC0, 0x8E]);
+}
+
+const PULSAR_PID: u16 = 0x9999;
+
+/// A Pulsar mouse whose vendor collection carries 17-byte reports with ID 8.
+fn pulsar_target(product_id: u16) -> ScanTarget {
+    let mut vendor = vendor_collection(0x3710, product_id, 1);
+    vendor.input_len = 17;
+    vendor.output_len = 17;
+    vendor.input_ids = vec![0x08];
+    vendor.output_ids = vec![0x08];
+    let mouse = collection(
+        &mouse_path(0x3710, product_id, 0, "7&1"),
+        Some(0),
+        None,
+        1,
+        2,
+    );
+    target(0x3710, product_id, "P1", vec![mouse, vendor])
+}
+
+fn pulsar_reply(command: u8, address: u16, data: &[u8]) -> Vec<u8> {
+    let mut report = [0u8; 17];
+    report[0] = 0x08;
+    report[1] = command;
+    report[3..5].copy_from_slice(&address.to_be_bytes());
+    report[5] = data.len() as u8;
+    report[6..6 + data.len()].copy_from_slice(data);
+    report[16] = calculate_checksum(&report);
+    report.to_vec()
+}
+
+const PROFILE_REQUEST: [u8; 2] = [0x08, 0x0E];
+const MEMORY_REQUEST: [u8; 2] = [0x08, 0x08];
+
+fn script_pulsar(hid: &ScriptedHid, rate_pair: [u8; 2]) -> (Vec<u8>, Vec<u8>) {
+    let profile = pulsar_reply(0x0E, 0, &[0]);
+    let memory = pulsar_reply(0x08, 0, &rate_pair);
+    hid.on_output(&PROFILE_REQUEST, vec![profile.clone()]);
+    hid.on_output(&MEMORY_REQUEST, vec![memory.clone()]);
+    (profile, memory)
+}
+
+fn run_pulsar(t: &ScanTarget, hid: &ScriptedHid) -> Vec<ProbeResult> {
+    pulsar::probe(&mut guarded(hid, t), t).unwrap()
+}
+
+#[test]
+fn pulsar_unknown_product_reads_rate_without_writing() {
+    let t = pulsar_target(PULSAR_PID);
+    let hid = fake(&t);
+    let (profile, memory) = script_pulsar(&hid, [0x02, 0x53]);
+
+    let results = run_pulsar(&t, &hid);
+
+    assert_eq!(results.len(), 1);
+    let result = &results[0];
+    assert_eq!(result.outcome, ProbeOutcome::Rate { hz: 500 });
+    assert_eq!(result.protocol, Protocol::PulsarNordic);
+    assert_eq!(result.interface, Some(1));
+    assert_eq!(result.replies, vec![profile, memory]);
+    assert!(!result.tested_on_hardware && !result.app_has_code);
+    assert!(result.hidpp.is_none());
+    // Exactly the two reads, and never the write command.
+    let commands: Vec<u8> = hid.sent().iter().map(|packet| packet[1]).collect();
+    assert_eq!(commands, vec![0x0E, 0x08]);
+    assert!(hid.sent().iter().all(|packet| packet[1] != 0x07));
+}
+
+#[test]
+fn pulsar_known_product_is_marked_as_tested_on_hardware() {
+    let t = pulsar_target(0x5406);
+    let hid = fake(&t);
+    script_pulsar(&hid, [0x01, 0x54]);
+
+    let results = run_pulsar(&t, &hid);
+
+    assert_eq!(outcomes(&results), vec![ProbeOutcome::Rate { hz: 1000 }]);
+    assert!(results[0].tested_on_hardware);
+    // The app's own transport is kept for mice it already drives.
+    assert_eq!(hid.sent_by_send_output_report().len(), 2);
+}
+
+#[test]
+fn pulsar_bad_complement_is_unexpected() {
+    for pair in [[0x02, 0x00], [0x02, 0x02], [0x03, 0x52], [0x00, 0x55]] {
+        let t = pulsar_target(PULSAR_PID);
+        let hid = fake(&t);
+        let (_, memory) = script_pulsar(&hid, pair);
+
+        let results = run_pulsar(&t, &hid);
+
+        assert_eq!(
+            outcomes(&results),
+            vec![ProbeOutcome::Unexpected],
+            "{pair:02X?}"
+        );
+        assert_eq!(results[0].replies[1], memory);
+    }
+}
+
+/// Pulsar's own software asks the mouse other things, and its replies look like ours.
+#[test]
+fn pulsar_replies_to_other_commands_are_never_mistaken_for_ours() {
+    let t = pulsar_target(PULSAR_PID);
+    let hid = fake(&t);
+    let battery = pulsar_reply(0x04, 0, &[80, 0]);
+    let turbo = pulsar_reply(0x08, 0x00B5, &[0x01, 0x54]);
+    let rate = pulsar_reply(0x08, 0, &[0x04, 0x51]);
+    let profile = pulsar_reply(0x0E, 0, &[0]);
+    hid.on_output(&PROFILE_REQUEST, vec![battery.clone(), profile.clone()]);
+    hid.on_output(&MEMORY_REQUEST, vec![turbo.clone(), rate.clone()]);
+
+    let results = run_pulsar(&t, &hid);
+
+    assert_eq!(outcomes(&results), vec![ProbeOutcome::Rate { hz: 250 }]);
+    assert_eq!(results[0].replies, vec![battery, profile, turbo, rate]);
+
+    // Only other traffic: nothing answers, so there is no rate at all.
+    let t = pulsar_target(PULSAR_PID);
+    let hid = fake(&t);
+    hid.on_output(&PROFILE_REQUEST, vec![pulsar_reply(0x04, 0, &[80, 0])]);
+    let results = run_pulsar(&t, &hid);
+    assert_eq!(outcomes(&results), vec![ProbeOutcome::NoReply]);
+    assert_eq!(hid.sent().len(), 3);
+}
+
+#[test]
+fn pulsar_uses_only_collections_that_carry_its_reports() {
+    let mut t = pulsar_target(PULSAR_PID);
+    t.collections[1].output_ids = vec![0x01];
+    let hid = fake(&t);
+    assert!(run_pulsar(&t, &hid).is_empty());
+
+    let mut t = pulsar_target(PULSAR_PID);
+    t.collections[1].input_len = 64;
+    assert!(run_pulsar(&t, &hid).is_empty());
+
+    let mut t = pulsar_target(PULSAR_PID);
+    t.collections[1].read_error = Some(5);
+    assert!(run_pulsar(&t, &hid).is_empty());
+    assert_untouched(&hid);
+}
+
+#[test]
+fn pulsar_cancel_and_unplug_end_the_scan() {
+    let t = pulsar_target(PULSAR_PID);
+
+    let hid = fake(&t);
+    let cancel = CancelFlag::default();
+    cancel.cancel();
+    assert_eq!(
+        pulsar::probe(&mut GuardedIo::new(&hid, &t, cancel), &t),
+        Err(ScanIoError::Cancelled)
+    );
+
+    let hid = fake(&t);
+    hid.fail_with(1167);
+    assert_eq!(
+        pulsar::probe(&mut guarded(&hid, &t), &t),
+        Err(ScanIoError::Unplugged)
+    );
+}

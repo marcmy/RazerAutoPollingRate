@@ -4,7 +4,15 @@
 //! deliberately do not derive `Serialize`.
 
 pub mod layout;
+pub mod pulsar;
+pub mod razer;
 pub mod wire;
+
+use wire::ScanIoError;
+
+/// At most this many distinct replies are kept per step, and this many bytes of each.
+const MAX_REPLIES: usize = 256;
+const MAX_REPLY_BYTES: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanConnection {
@@ -54,4 +62,78 @@ pub struct ScanTarget {
     pub serial_number: Option<String>,
     /// Two mice with the same VID:PID are connected.
     pub duplicate: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    RazerHyperPolling,
+    RazerClassic,
+    LogitechHidpp,
+    Asus,
+    PulsarNordic,
+    SinoWealth,
+    Roccat,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    /// A reply that passed every check and holds a polling rate.
+    Rate {
+        hz: u32,
+    },
+    /// A reply that makes sense but holds no rate.
+    Answered {
+        note: String,
+    },
+    /// A reply that failed its checks, or holds a value that means nothing.
+    Unexpected,
+    NotSupported,
+    NoReply,
+    Failed {
+        error: String,
+    },
+}
+
+impl ProbeOutcome {
+    /// What a failed read means for one probe. Only a cancelled scan and an unplugged mouse end
+    /// the whole scan, so they stay errors.
+    pub(crate) fn from_error(error: ScanIoError) -> Result<Self, ScanIoError> {
+        match error {
+            ScanIoError::Cancelled | ScanIoError::Unplugged => Err(error),
+            ScanIoError::NoReply => Ok(Self::NoReply),
+            other => Ok(Self::Failed {
+                error: other.to_string(),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HidppSummary {
+    pub device_index: u8,
+    pub name: Option<String>,
+    pub features: Vec<u16>,
+}
+
+/// What one protocol said on one collection. `replies` are raw and must be redacted before they
+/// are reported or logged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeResult {
+    pub protocol: Protocol,
+    pub interface: Option<u8>,
+    pub collection: Option<u8>,
+    pub outcome: ProbeOutcome,
+    pub replies: Vec<Vec<u8>>,
+    pub tested_on_hardware: bool,
+    /// The app can already drive this protocol.
+    pub app_has_code: bool,
+    pub hidpp: Option<HidppSummary>,
+}
+
+/// Keeps `report` unless an equal one is already kept or the step has enough replies.
+pub(crate) fn remember_reply(replies: &mut Vec<Vec<u8>>, report: &[u8]) {
+    let report = &report[..report.len().min(MAX_REPLY_BYTES)];
+    if replies.len() < MAX_REPLIES && !replies.iter().any(|kept| kept == report) {
+        replies.push(report.to_vec());
+    }
 }

@@ -28,7 +28,8 @@ struct QueuedInput {
 
 #[derive(Default)]
 struct State {
-    feature_replies: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The replies to each matching feature request in turn. The last one repeats.
+    feature_replies: Vec<(Vec<u8>, VecDeque<Vec<u8>>)>,
     output_replies: Vec<ScriptedOutput>,
     pending_feature: Option<Vec<u8>>,
     input_queue: VecDeque<QueuedInput>,
@@ -161,7 +162,15 @@ impl ScriptedHid {
     pub fn on_feature(&self, request_prefix: &[u8], reply: &[u8]) {
         let mut s = self.state.lock().unwrap();
         s.feature_replies
-            .push((request_prefix.to_vec(), reply.to_vec()));
+            .push((request_prefix.to_vec(), VecDeque::from([reply.to_vec()])));
+    }
+
+    /// Like `on_feature`, but each `get_feature_report` gets the next of `replies`. The last one
+    /// repeats.
+    pub fn on_feature_in_turn(&self, request_prefix: &[u8], replies: Vec<Vec<u8>>) {
+        let mut s = self.state.lock().unwrap();
+        s.feature_replies
+            .push((request_prefix.to_vec(), replies.into()));
     }
 
     /// After an output report starting with `request_prefix` is sent, `replies` are queued for
@@ -314,13 +323,16 @@ impl HidFeatureHandle for ScriptedFeature {
     }
 
     fn get_feature_report(&mut self, _report_id: u8, _len: usize) -> Result<Vec<u8>, HidError> {
-        let s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap();
         s.failure("HidD_GetFeature failed")?;
         let request = s.pending_feature.clone().unwrap_or_default();
         s.feature_replies
-            .iter()
+            .iter_mut()
             .find(|(prefix, _)| request.starts_with(prefix))
-            .map(|(_, reply)| reply.clone())
+            .and_then(|(_, replies)| match replies.len() {
+                0 | 1 => replies.front().cloned(),
+                _ => replies.pop_front(),
+            })
             .ok_or_else(|| HidError::Message("No scripted feature reply".to_string()))
     }
 
