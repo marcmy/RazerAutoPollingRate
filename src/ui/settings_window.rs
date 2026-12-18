@@ -651,6 +651,25 @@ impl SettingsWindowContent {
                                 .color(palette.text_primary),
                         );
 
+                        if let Some(err) = self.runtime.error.as_deref().filter(|s| !s.is_empty()) {
+                            if self.runtime.device_name.is_some() {
+                                let badge = self
+                                    .runtime
+                                    .error_kind
+                                    .map(|k| k.ui_badge_label())
+                                    .unwrap_or("HID ERROR");
+                                let pill_fill = mix_rgb(palette.bg_card, palette.danger, 0.18);
+                                let pill_border = mix_rgb(palette.bg_card, palette.danger, 0.55);
+                                pill_badge(ui, badge, palette.danger, pill_fill, Some(pill_border));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(err).size(10.5).color(palette.text_muted),
+                                    )
+                                    .truncate(),
+                                );
+                            }
+                        }
+
                         if let Some(rate) = self.runtime.current_rate {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -1996,6 +2015,60 @@ impl SettingsWindowContent {
 
         ScrollArea::vertical().show(ui, |ui| {
             let full_inner_w = (ui.available_width() - 42.0).max(360.0);
+
+            card_frame().show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(full_inner_w);
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.label(
+                        RichText::new("Hardware status")
+                            .strong()
+                            .size(14.0)
+                            .color(palette.text_primary),
+                    );
+                    let dev_line = match (
+                        self.runtime.device_name.as_deref(),
+                        self.runtime.detected_vendor_id,
+                        self.runtime.detected_product_id,
+                        self.runtime.backend.as_deref(),
+                    ) {
+                        (Some(name), Some(vid), Some(pid), Some(backend)) => {
+                            format!("{name} ({vid:04X}:{pid:04X}, backend: {backend})")
+                        }
+                        (Some(name), _, _, Some(backend)) => {
+                            format!("{name} (backend: {backend})")
+                        }
+                        (Some(name), _, _, None) => name.to_string(),
+                        _ => "No supported mouse detected".to_string(),
+                    };
+                    ui.label(
+                        RichText::new(format!("Detected device: {dev_line}"))
+                            .size(12.0)
+                            .color(palette.text_primary),
+                    );
+                    if let Some(rate) = self.runtime.current_rate {
+                        ui.label(
+                            RichText::new(format!("Current polling rate: {rate} Hz"))
+                                .size(12.0)
+                                .color(palette.text_muted),
+                        );
+                    }
+                    if let Some(err) = self.runtime.error.as_deref().filter(|s| !s.is_empty()) {
+                        let kind_label = self
+                            .runtime
+                            .error_kind
+                            .map(|k| k.ui_detail_prefix())
+                            .unwrap_or("Hardware error");
+                        ui.label(
+                            RichText::new(format!("{kind_label}: {err}"))
+                                .size(12.0)
+                                .color(palette.danger),
+                        );
+                    }
+                });
+            });
+
+            ui.add_space(12.0);
 
             card_frame().show(ui, |ui| {
                 ui.vertical(|ui| {

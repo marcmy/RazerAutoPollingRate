@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use razerautopollingrate::config::rates::{
@@ -7,7 +7,8 @@ use razerautopollingrate::config::rates::{
 };
 use razerautopollingrate::hardware::devices::{
     razer_device_spec, ConnectionKind, MouseBackendKind, RazerModel, CRAZYLIGHT_VENDOR_ID,
-    CRAZYLIGHT_WIRED_1K_PID, CRAZYLIGHT_WIRED_8K_PID, CRAZYLIGHT_WIRELESS_PID, RAZER_VENDOR_ID,
+    CRAZYLIGHT_WIRED_1K_PID, CRAZYLIGHT_WIRED_8K_PID, CRAZYLIGHT_WIRELESS_PID, RAZER_DONGLES,
+    RAZER_VENDOR_ID,
 };
 use razerautopollingrate::hardware::discovery::DiscoverySummary;
 use razerautopollingrate::hardware::pulsar_backend::{
@@ -31,7 +32,8 @@ use razerautopollingrate::hardware::runtime::{
     BackendCapabilities, BackendError, DeviceRuntimeInfo, MouseBackend,
 };
 use razerautopollingrate::hardware::win_hid::{
-    HidCaps, HidDeviceInfo, HidError, HidFeatureHandle, HidInputHandle, HidPlatform,
+    open_feature_handle_with_fallback, FeatureAccessMode, HidCaps, HidDeviceInfo, HidError,
+    HidFeatureHandle, HidInputHandle, HidOpenFailure, HidPlatform,
 };
 use razerautopollingrate::hardware::win_usb_enum::UsbDeviceSummary;
 
@@ -103,6 +105,7 @@ struct MockHidState {
     input_replies: VecDeque<Vec<u8>>,
     output_sends: Vec<(String, Vec<u8>)>,
     opened_paths: Vec<String>,
+    fail_feature_open_paths: HashSet<String>,
 }
 
 impl MockHidState {
@@ -118,6 +121,7 @@ impl MockHidState {
             input_replies: VecDeque::new(),
             output_sends: Vec::new(),
             opened_paths: Vec::new(),
+            fail_feature_open_paths: HashSet::new(),
         }
     }
 }
@@ -217,6 +221,11 @@ impl HidPlatform for MockHidPlatform {
         let mut s = self.state.lock().unwrap();
         s.feature_opens += 1;
         s.opened_paths.push(path.to_string());
+        if s.fail_feature_open_paths.contains(path) {
+            return Err(HidError::Message(format!(
+                "CreateFileW({path}) failed: Access is denied"
+            )));
+        }
         Ok(Box::new(MockFeatureHandle {
             state: Arc::clone(&self.state),
         }))
@@ -515,8 +524,13 @@ fn windows_razer_falls_back_to_winusb_and_prioritizes_exact_winusb_serial_and_re
     );
 
     let d = diags.lock().unwrap();
-    assert_eq!(d.len(), 1);
-    assert_eq!(d[0].0, "polling_rate_query_attempt_failed");
+    assert_eq!(d.len(), 2);
+    assert_eq!(d[0].0, "razer_device_selected");
+    assert_eq!(
+        d[0].1.get("transport").and_then(|v| v.as_str()),
+        Some("winusb")
+    );
+    assert_eq!(d[1].0, "polling_rate_query_attempt_failed");
 }
 
 // ============================================================================
@@ -1193,4 +1207,474 @@ fn pulsar_get_polling_rate_reads_two_bytes_for_bibimbap_sync() {
     for pkt in rate_reads {
         assert_eq!(pkt[5], 2, "polling-rate read must request 2 bytes");
     }
+}
+
+// ============================================================================
+// GitHub Issue #171 regressions: DeathAdder V4 Pro MI_00 feature-handle access,
+// multi-collection fallback, non-composite interface 0 matching & diagnostics
+// ============================================================================
+
+#[test]
+fn win_hid_feature_open_falls_back_to_query_only_on_access_denied_and_sharing_violation() {
+    // 1. Read/write succeeds immediately -> single attempt, ReadWrite mode
+    let mut attempts = Vec::new();
+    let (h, mode) = open_feature_handle_with_fallback(|m| {
+        attempts.push(m);
+        Ok::<_, HidOpenFailure>(42usize)
+    })
+    .unwrap();
+    assert_eq!(h, 42);
+    assert_eq!(mode, FeatureAccessMode::ReadWrite);
+    assert_eq!(attempts, vec![FeatureAccessMode::ReadWrite]);
+
+    // 2. OS-exclusive mouse collection denies RW -> falls back to QueryOnly (desired_access = 0)
+    let mut attempts = Vec::new();
+    let (h, mode) = open_feature_handle_with_fallback(|m| {
+        attempts.push(m);
+        match m {
+            FeatureAccessMode::ReadWrite => Err(HidOpenFailure {
+                retry_query_only: true,
+                error: HidError::Message("Access is denied (0x80070005)".into()),
+            }),
+            FeatureAccessMode::QueryOnly => Ok(99usize),
+        }
+    })
+    .unwrap();
+    assert_eq!(h, 99);
+    assert_eq!(mode, FeatureAccessMode::QueryOnly);
+    assert_eq!(
+        attempts,
+        vec![FeatureAccessMode::ReadWrite, FeatureAccessMode::QueryOnly]
+    );
+
+    // 3. Non-access error (e.g. device unplugged / FILE_NOT_FOUND) does NOT retry
+    let mut attempts = Vec::new();
+    let err = open_feature_handle_with_fallback(|m| {
+        attempts.push(m);
+        Err::<usize, _>(HidOpenFailure {
+            retry_query_only: false,
+            error: HidError::Message("The system cannot find the file specified".into()),
+        })
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("cannot find the file"));
+    assert_eq!(attempts, vec![FeatureAccessMode::ReadWrite]);
+
+    // 4. Both RW and QueryOnly fail -> error surfaces both details
+    let err = open_feature_handle_with_fallback(|m| match m {
+        FeatureAccessMode::ReadWrite => Err::<usize, _>(HidOpenFailure {
+            retry_query_only: true,
+            error: HidError::Message("Access is denied".into()),
+        }),
+        FeatureAccessMode::QueryOnly => Err(HidOpenFailure {
+            retry_query_only: false,
+            error: HidError::Message("Device detached".into()),
+        }),
+    })
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("Access is denied"));
+    assert!(msg.contains("Device detached"));
+}
+
+#[test]
+fn deathadder_v4_pro_wired_and_wireless_hid_mi00_and_multi_collection_fallback() {
+    // 1. Both wired (0x00BE) and wireless (0x00BF) DeathAdder V4 Pro expose 91B feature reports
+    //    on MI_00 system mouse TLC (UsagePage=0x01, Usage=0x02) or non-composite interface 0.
+    for (pid, path, iface) in [
+        (
+            0x00BEu16,
+            r"\\?\hid#vid_1532&pid_00be&mi_00#7&1234&0&0000#{4d1e55b2}",
+            Some(0),
+        ),
+        (
+            0x00BFu16,
+            r"\\?\hid#vid_1532&pid_00bf#7&5678&0&0000#{4d1e55b2}",
+            None,
+        ),
+    ] {
+        let hid_state = Arc::new(Mutex::new(MockHidState::new()));
+        {
+            let mut s = hid_state.lock().unwrap();
+            s.devices.push(HidDeviceInfo {
+                vendor_id: RAZER_VENDOR_ID,
+                product_id: pid,
+                path: path.into(),
+                interface: iface,
+                usage_page: 0x0001,
+                usage: 0x0002,
+                serial_number: None,
+                product_name: Some("Razer DeathAdder V4 Pro".into()),
+            });
+            s.caps.insert(
+                path.into(),
+                HidCaps {
+                    usage_page: 0x0001,
+                    usage: 0x0002,
+                    input_report_byte_length: 8,
+                    output_report_byte_length: 0,
+                    feature_report_byte_length: 91,
+                },
+            );
+            // Read 4000 Hz, then set 8000 Hz (stage 1, stage 2, readback)
+            s.feature_replies.push_back(razer_hid_reply(0x02));
+            s.feature_replies.push_back(razer_hid_reply(0x01));
+            s.feature_replies.push_back(razer_hid_reply(0x01));
+            s.feature_replies.push_back(razer_hid_reply(0x01));
+        }
+
+        let diags = Arc::new(Mutex::new(Vec::new()));
+        let diags_cb = Arc::clone(&diags);
+        let hid = MockHidPlatform::new(Arc::clone(&hid_state));
+        let mut backend = RazerBackend::new(&hid, None, Some(pid), None)
+            .with_delay_ms(0)
+            .with_diagnostic_cb(move |ev, details| {
+                diags_cb.lock().unwrap().push((ev.to_string(), details));
+            });
+
+        backend.discover().unwrap();
+        assert_eq!(backend.interface_number(), Some(0));
+        assert_eq!(
+            backend.device_info().product_name.as_deref(),
+            Some("Razer DeathAdder V4 Pro")
+        );
+        backend.open().unwrap();
+        assert_eq!(backend.get_polling_rate().unwrap(), 4000);
+        assert_eq!(backend.set_polling_rate(8000).unwrap(), 8000);
+        backend.close();
+
+        let d = diags.lock().unwrap();
+        assert!(d.iter().any(|(ev, map)| {
+            ev == "razer_device_selected"
+                && map.get("transport").and_then(|v| v.as_str()) == Some("hid")
+                && map.get("productId").and_then(|v| v.as_u64()) == Some(u64::from(pid))
+                && map.get("interfaceNumber").and_then(|v| v.as_u64()) == Some(0)
+                && map.get("featureReportLength").and_then(|v| v.as_u64()) == Some(91)
+        }));
+    }
+
+    // 2. Multi-collection fallback + caps unavailable diagnostic:
+    //    MI_00 has broken-caps Col01, vendor Col02 (fails open), and mouse Col03 (succeeds).
+    let hid_state = Arc::new(Mutex::new(MockHidState::new()));
+    {
+        let mut s = hid_state.lock().unwrap();
+        let bad_caps = r"\\?\hid#vid_1532&pid_00bf&mi_00&col01#1";
+        let vendor_fail_open = r"\\?\hid#vid_1532&pid_00bf&mi_00&col02#1";
+        let mouse_ok = r"\\?\hid#vid_1532&pid_00bf&mi_00&col03#1";
+
+        for (path, usage_page, usage) in [
+            (bad_caps, 0xFF00, 0x01),
+            (vendor_fail_open, 0xFF00, 0x02),
+            (mouse_ok, 0x0001, 0x02),
+        ] {
+            s.devices.push(HidDeviceInfo {
+                vendor_id: RAZER_VENDOR_ID,
+                product_id: 0x00BF,
+                path: path.into(),
+                interface: Some(0),
+                usage_page,
+                usage,
+                serial_number: Some("DAV4-1".into()),
+                product_name: Some("Razer DeathAdder V4 Pro".into()),
+            });
+        }
+        // bad_caps intentionally absent from s.caps -> inspect_caps returns Err
+        s.caps.insert(
+            vendor_fail_open.into(),
+            HidCaps {
+                usage_page: 0xFF00,
+                usage: 0x02,
+                feature_report_byte_length: 91,
+                ..Default::default()
+            },
+        );
+        s.caps.insert(
+            mouse_ok.into(),
+            HidCaps {
+                usage_page: 0x0001,
+                usage: 0x02,
+                feature_report_byte_length: 91,
+                ..Default::default()
+            },
+        );
+        s.fail_feature_open_paths.insert(vendor_fail_open.into());
+        s.feature_replies.push_back(razer_hid_reply(0x04)); // 2000 Hz
+    }
+
+    let diags = Arc::new(Mutex::new(Vec::new()));
+    let diags_cb = Arc::clone(&diags);
+    let hid = MockHidPlatform::new(Arc::clone(&hid_state));
+    let mut backend = RazerBackend::new(&hid, None, Some(0x00BF), None)
+        .with_delay_ms(0)
+        .with_diagnostic_cb(move |ev, details| {
+            diags_cb.lock().unwrap().push((ev.to_string(), details));
+        });
+
+    backend.discover().unwrap();
+    backend.open().unwrap();
+    assert_eq!(
+        backend.device_info().path.as_deref(),
+        Some(r"\\?\hid#vid_1532&pid_00bf&mi_00&col03#1")
+    );
+    assert_eq!(backend.get_polling_rate().unwrap(), 2000);
+    backend.close();
+
+    let s = hid_state.lock().unwrap();
+    assert_eq!(
+        s.opened_paths,
+        vec![
+            r"\\?\hid#vid_1532&pid_00bf&mi_00&col02#1".to_string(),
+            r"\\?\hid#vid_1532&pid_00bf&mi_00&col03#1".to_string(),
+        ]
+    );
+    let d = diags.lock().unwrap();
+    assert!(d.iter().any(|(ev, _)| ev == "razer_hid_caps_unavailable"));
+    assert!(d.iter().any(|(ev, map)| {
+        ev == "razer_device_selected"
+            && map.get("candidateCount").and_then(|v| v.as_u64()) == Some(2)
+    }));
+}
+
+#[test]
+fn all_supported_razer_models_discover_open_and_switch_over_hid_feature_reports() {
+    assert_eq!(RAZER_DONGLES.len(), 9);
+    for spec in RAZER_DONGLES {
+        let expected_iface = if matches!(spec.product_id, 0x00E5 | 0x00E6) {
+            0x03u8
+        } else {
+            0x00u8
+        };
+        assert_eq!(spec.interface_index, expected_iface);
+
+        let hid_state = Arc::new(Mutex::new(MockHidState::new()));
+        let wrong_iface = if spec.interface_index == 0 { 1u8 } else { 0u8 };
+        let good_path = format!(
+            r"\\?\hid#vid_1532&pid_{:04x}&mi_{:02x}#7&1234&0&0000#{{4d1e55b2}}",
+            spec.product_id, spec.interface_index
+        );
+        let wrong_path = format!(
+            r"\\?\hid#vid_1532&pid_{:04x}&mi_{:02x}#7&1234&0&0000#{{4d1e55b2}}",
+            spec.product_id, wrong_iface
+        );
+        let (usage_page, usage) = if spec.interface_index == 0 {
+            (0x0001u16, 0x0002u16) // OS-exclusive system mouse collection on MI_00
+        } else {
+            (0xFF00u16, 0x0001u16) // Vendor collection on MI_03 (Viper V4 Pro)
+        };
+
+        {
+            let mut s = hid_state.lock().unwrap();
+            // Wrong interface distractor with 91B feature report must be ignored
+            s.devices.push(HidDeviceInfo {
+                vendor_id: RAZER_VENDOR_ID,
+                product_id: spec.product_id,
+                path: wrong_path.clone(),
+                interface: None, // exercise &mi_XX path parsing
+                usage_page: 0xFF00,
+                usage: 0x0001,
+                serial_number: None,
+                product_name: Some(spec.name.into()),
+            });
+            s.caps.insert(
+                wrong_path,
+                HidCaps {
+                    usage_page: 0xFF00,
+                    usage: 0x0001,
+                    feature_report_byte_length: 91,
+                    ..Default::default()
+                },
+            );
+            // Target control interface
+            s.devices.push(HidDeviceInfo {
+                vendor_id: RAZER_VENDOR_ID,
+                product_id: spec.product_id,
+                path: good_path.clone(),
+                interface: None, // exercise &mi_XX path parsing
+                usage_page,
+                usage,
+                serial_number: None,
+                product_name: Some(spec.name.into()),
+            });
+            s.caps.insert(
+                good_path.clone(),
+                HidCaps {
+                    usage_page,
+                    usage,
+                    feature_report_byte_length: 91,
+                    ..Default::default()
+                },
+            );
+            // Read 4000 Hz, then set 8000 Hz (stage 1, stage 2, readback)
+            s.feature_replies.push_back(razer_hid_reply(0x02));
+            s.feature_replies.push_back(razer_hid_reply(0x01));
+            s.feature_replies.push_back(razer_hid_reply(0x01));
+            s.feature_replies.push_back(razer_hid_reply(0x01));
+        }
+
+        let hid = MockHidPlatform::new(Arc::clone(&hid_state));
+        let mut backend =
+            RazerBackend::new(&hid, None, Some(spec.product_id), None).with_delay_ms(0);
+        backend.discover().unwrap();
+        assert_eq!(backend.interface_number(), Some(spec.interface_index));
+        assert_eq!(
+            backend.device_info().path.as_deref(),
+            Some(good_path.as_str())
+        );
+        assert_eq!(backend.is_8k_compatible(), spec.is_8k_compatible);
+        backend.open().unwrap();
+        assert_eq!(backend.get_polling_rate().unwrap(), 4000);
+        assert_eq!(backend.set_polling_rate(8000).unwrap(), 8000);
+        backend.close();
+
+        let s = hid_state.lock().unwrap();
+        assert_eq!(s.opened_paths, vec![good_path]);
+        assert_eq!(s.feature_sends.len(), 4);
+        assert!(s
+            .feature_sends
+            .iter()
+            .all(|pkt| pkt.len() == 91 && pkt[0] == 0x00));
+    }
+}
+
+#[test]
+fn preferred_razer_product_id_never_hijacks_other_razer_hid_and_allows_winusb_fallback() {
+    // Dock Pro (0x00A4) is present on HID, while preferred Viper V3 Pro (0x00C1) is WinUSB-bound.
+    let hid_state = Arc::new(Mutex::new(MockHidState::new()));
+    {
+        let mut s = hid_state.lock().unwrap();
+        let dock_path = r"\\?\hid#vid_1532&pid_00a4&mi_00#7&1&0&0000#{4d1e55b2}";
+        s.devices.push(HidDeviceInfo {
+            vendor_id: RAZER_VENDOR_ID,
+            product_id: 0x00A4,
+            path: dock_path.into(),
+            interface: Some(0),
+            usage_page: 0x0001,
+            usage: 0x0002,
+            serial_number: None,
+            product_name: Some("Razer Mouse Dock Pro".into()),
+        });
+        s.caps.insert(
+            dock_path.into(),
+            HidCaps {
+                usage_page: 0x0001,
+                usage: 0x0002,
+                feature_report_byte_length: 91,
+                ..Default::default()
+            },
+        );
+    }
+
+    let usb_state = Arc::new(Mutex::new(MockUsbState {
+        candidates: vec![WinUsbDeviceCandidate {
+            vendor_id: RAZER_VENDOR_ID,
+            product_id: 0x00C1,
+            serial_number: None,
+            product_name: Some("Razer Viper V3 Pro".into()),
+            interface_index: 0,
+        }],
+        replies: VecDeque::from(vec![razer_usb_reply(0x02)]),
+        outs: Vec::new(),
+        opens: 0,
+        claimed_ifaces: Vec::new(),
+    }));
+
+    let hid = MockHidPlatform::new(Arc::clone(&hid_state));
+    let usb = MockUsbProvider {
+        state: Arc::clone(&usb_state),
+    };
+
+    // 1. Preferred 0x00C1 must fall through to WinUSB instead of hijacking 0x00A4 on HID
+    let mut backend = RazerBackend::new(&hid, Some(&usb), Some(0x00C1), None).with_delay_ms(0);
+    backend.discover().unwrap();
+    assert_eq!(backend.device_info().product_id, 0x00C1);
+    backend.open().unwrap();
+    assert_eq!(backend.get_polling_rate().unwrap(), 4000);
+    backend.close();
+    assert_eq!(hid_state.lock().unwrap().feature_opens, 0);
+    assert_eq!(usb_state.lock().unwrap().opens, 1);
+
+    // 2. Preferred 0x00BF absent from both HID and WinUSB returns NotFound (never hijacks 0x00A4)
+    let mut missing = RazerBackend::new(&hid, Some(&usb), Some(0x00BF), None).with_delay_ms(0);
+    assert!(matches!(missing.discover(), Err(BackendError::NotFound(_))));
+}
+
+struct FailingUsbProvider;
+
+impl RazerUsbProvider for FailingUsbProvider {
+    fn discover_candidates(&self) -> Result<Vec<WinUsbDeviceCandidate>, BackendError> {
+        Err(BackendError::Transport(
+            "nusb list_devices failed: device enumeration aborted".to_string(),
+        ))
+    }
+
+    fn open_candidate(
+        &self,
+        _candidate: &WinUsbDeviceCandidate,
+    ) -> Result<Box<dyn RazerUsbHandle>, BackendError> {
+        unreachable!("open_candidate must not run after a failed enumeration")
+    }
+}
+
+#[test]
+fn razer_winusb_enumeration_error_surfaces_without_hid_and_keeps_hid_when_present() {
+    // 1. No HID candidate: the WinUSB enumeration error is the discovery failure and must not be
+    //    relabeled as "No supported Razer HyperPolling device found" (Electron rethrew it).
+    let empty_hid = MockHidPlatform::new(Arc::new(Mutex::new(MockHidState::new())));
+    let mut no_hid = RazerBackend::new(&empty_hid, Some(&FailingUsbProvider), Some(0x00C1), None)
+        .with_delay_ms(0);
+    match no_hid.discover() {
+        Err(BackendError::Transport(msg)) => {
+            assert!(msg.contains("nusb list_devices failed"), "{msg}");
+        }
+        other => panic!("expected the WinUSB enumeration error, got {other:?}"),
+    }
+
+    // 2. HID candidate present but the preferred serial forces a WinUSB lookup: an enumeration
+    //    error keeps the working HID path and is reported as a diagnostic instead of failing.
+    let hid_state = Arc::new(Mutex::new(MockHidState::new()));
+    let path = r"\\?\hid#vid_1532&pid_00c1&mi_00#7&1&0&0000#{4d1e55b2}";
+    {
+        let mut s = hid_state.lock().unwrap();
+        s.devices.push(HidDeviceInfo {
+            vendor_id: RAZER_VENDOR_ID,
+            product_id: 0x00C1,
+            path: path.into(),
+            interface: Some(0),
+            usage_page: 0xFF00,
+            usage: 0x0001,
+            serial_number: Some("OTHER".into()),
+            product_name: Some("Razer Viper V3 Pro".into()),
+        });
+        s.caps.insert(
+            path.into(),
+            HidCaps {
+                usage_page: 0xFF00,
+                usage: 0x0001,
+                feature_report_byte_length: 91,
+                ..Default::default()
+            },
+        );
+        s.feature_replies.push_back(razer_hid_reply(0x02));
+    }
+    let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&events);
+    let hid = MockHidPlatform::new(Arc::clone(&hid_state));
+    let mut backend = RazerBackend::new(
+        &hid,
+        Some(&FailingUsbProvider),
+        Some(0x00C1),
+        Some("WANTED".into()),
+    )
+    .with_delay_ms(0)
+    .with_diagnostic_cb(move |event, _| sink.lock().unwrap().push(event.to_string()));
+    backend.discover().unwrap();
+    assert_eq!(backend.device_info().path.as_deref(), Some(path));
+    backend.open().unwrap();
+    assert_eq!(backend.get_polling_rate().unwrap(), 4000);
+    backend.close();
+    let events = events.lock().unwrap();
+    assert!(events
+        .iter()
+        .any(|e| e == "razer_winusb_enumeration_failed"));
+    assert!(events.iter().any(|e| e == "razer_device_selected"));
 }

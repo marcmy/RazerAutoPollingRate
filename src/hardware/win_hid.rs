@@ -63,6 +63,51 @@ pub enum HidError {
     Timeout(u32),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeatureAccessMode {
+    ReadWrite,
+    QueryOnly,
+}
+
+impl FeatureAccessMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ReadWrite => "read-write",
+            Self::QueryOnly => "query-only",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct HidOpenFailure {
+    pub retry_query_only: bool,
+    pub error: HidError,
+}
+
+/// Mirrors `hidapi`/`node-hid` on Windows: attempts Read/Write access first, and falls back
+/// to `dwDesiredAccess = 0` (`QueryOnly`) when Windows rejects RW access on OS-exclusive
+/// system mouse/keyboard HID collections (e.g. Razer `MI_00` on DeathAdder V4 Pro `00BE`/`00BF`).
+/// `HidD_SetFeature` and `HidD_GetFeature` (`FILE_ANY_ACCESS` IOCTLs) succeed on `QueryOnly` handles.
+pub fn open_feature_handle_with_fallback<H, F>(
+    mut open_with_mode: F,
+) -> Result<(H, FeatureAccessMode), HidError>
+where
+    F: FnMut(FeatureAccessMode) -> Result<H, HidOpenFailure>,
+{
+    match open_with_mode(FeatureAccessMode::ReadWrite) {
+        Ok(handle) => Ok((handle, FeatureAccessMode::ReadWrite)),
+        Err(rw_err) if rw_err.retry_query_only => open_with_mode(FeatureAccessMode::QueryOnly)
+            .map(|handle| (handle, FeatureAccessMode::QueryOnly))
+            .map_err(|q_err| {
+                HidError::Message(format!(
+                    "{} (query-only fallback also failed: {})",
+                    rw_err.error, q_err.error
+                ))
+            }),
+        Err(rw_err) => Err(rw_err.error),
+    }
+}
+
 pub trait HidInputHandle: Send {
     fn read_timeout(&mut self, buf: &mut [u8], timeout_ms: u32) -> Result<usize, HidError>;
     fn close(&mut self);
@@ -106,8 +151,8 @@ mod win_impl {
         PHIDP_PREPARSED_DATA,
     };
     use windows::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
-        WAIT_TIMEOUT,
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_IO_PENDING, ERROR_SHARING_VIOLATION,
+        HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, ReadFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
@@ -123,7 +168,11 @@ mod win_impl {
             .collect()
     }
 
-    fn open_hid_handle(path: &str, access: u32, overlapped: bool) -> Result<HANDLE, HidError> {
+    fn open_hid_handle_classified(
+        path: &str,
+        access: u32,
+        overlapped: bool,
+    ) -> Result<HANDLE, HidOpenFailure> {
         let wide = to_wide(path);
         let flags = if overlapped {
             FILE_FLAG_OVERLAPPED
@@ -141,13 +190,26 @@ mod win_impl {
                 None,
             )
         }
-        .map_err(|e| HidError::Message(format!("CreateFileW({path}) failed: {e}")))?;
+        .map_err(|e| {
+            let code = e.code();
+            let retry_query_only = code == ERROR_ACCESS_DENIED.to_hresult()
+                || code == ERROR_SHARING_VIOLATION.to_hresult();
+            HidOpenFailure {
+                retry_query_only,
+                error: HidError::Message(format!("CreateFileW({path}) failed: {e}")),
+            }
+        })?;
         if handle == INVALID_HANDLE_VALUE || handle.0.is_null() {
-            return Err(HidError::Message(format!(
-                "CreateFileW({path}) returned invalid handle"
-            )));
+            return Err(HidOpenFailure {
+                retry_query_only: false,
+                error: HidError::Message(format!("CreateFileW({path}) returned invalid handle")),
+            });
         }
         Ok(handle)
+    }
+
+    fn open_hid_handle(path: &str, access: u32, overlapped: bool) -> Result<HANDLE, HidError> {
+        open_hid_handle_classified(path, access, overlapped).map_err(|f| f.error)
     }
 
     pub fn inspect_caps_from_handle(handle: HANDLE, path: &str) -> Result<HidCaps, HidError> {
@@ -251,7 +313,8 @@ mod win_impl {
                 continue;
             }
 
-            let mut buffer = vec![0u8; required_size as usize];
+            let words = (required_size as usize).div_ceil(std::mem::size_of::<u32>());
+            let mut buffer = vec![0u32; words];
             let detail_ptr = buffer.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
             unsafe {
                 (*detail_ptr).cbSize =
@@ -273,9 +336,10 @@ mod win_impl {
             }
 
             let path_offset = std::mem::offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
+            let byte_len = required_size as usize;
             let wide_slice = unsafe {
-                let ptr = buffer.as_ptr().add(path_offset) as *const u16;
-                let max_chars = (buffer.len() - path_offset) / 2;
+                let ptr = (buffer.as_ptr() as *const u8).add(path_offset) as *const u16;
+                let max_chars = byte_len.saturating_sub(path_offset) / 2;
                 let slice = std::slice::from_raw_parts(ptr, max_chars);
                 let nul = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
                 &slice[..nul]
@@ -420,6 +484,7 @@ mod win_impl {
 
     pub struct Win32HidFeatureHandle {
         handle: HANDLE,
+        access_mode: FeatureAccessMode,
         closed: bool,
     }
 
@@ -427,9 +492,16 @@ mod win_impl {
 
     impl Win32HidFeatureHandle {
         pub fn open(path: &str) -> Result<Self, HidError> {
-            let handle = open_hid_handle(path, FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0, false)?;
+            let (handle, access_mode) = open_feature_handle_with_fallback(|mode| {
+                let access = match mode {
+                    FeatureAccessMode::ReadWrite => FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+                    FeatureAccessMode::QueryOnly => 0,
+                };
+                open_hid_handle_classified(path, access, false)
+            })?;
             Ok(Self {
                 handle,
+                access_mode,
                 closed: false,
             })
         }
@@ -450,7 +522,8 @@ mod win_impl {
             } else {
                 let code = unsafe { GetLastError().0 };
                 Err(HidError::Message(format!(
-                    "HidD_SetFeature failed (Win32Error={code})"
+                    "HidD_SetFeature failed (Win32Error={code}, access={})",
+                    self.access_mode.as_str()
                 )))
             }
         }
@@ -471,7 +544,8 @@ mod win_impl {
             } else {
                 let code = unsafe { GetLastError().0 };
                 Err(HidError::Message(format!(
-                    "HidD_GetFeature failed (Win32Error={code})"
+                    "HidD_GetFeature failed (Win32Error={code}, access={})",
+                    self.access_mode.as_str()
                 )))
             }
         }
