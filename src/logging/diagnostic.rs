@@ -3,12 +3,12 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use jiff::{tz::TimeZone, Timestamp, Zoned};
+use jiff::{tz::TimeZone, Timestamp, ZonedDateTime};
 use serde_json::{Map, Value};
 
 pub const DEFAULT_MAX_LOG_FILES: usize = 10;
 
-pub fn format_log_date(timestamp: Zoned) -> String {
+pub fn format_log_date(timestamp: ZonedDateTime) -> String {
     timestamp.strftime("%m-%d-%Y").to_string()
 }
 
@@ -110,7 +110,7 @@ impl DiagnosticLogger {
 
     fn start(&mut self, program: &str, target_rate: Option<u32>, now: Timestamp) {
         let _ = fs::create_dir_all(&self.log_directory);
-        let date_prefix = format_log_date(now.to_zoned(TimeZone::system()));
+        let date_prefix = format_log_date(now.to_zoned_datetime(TimeZone::system()));
         let safe_name = sanitize_log_name(program);
         let file_name = format!("{date_prefix}-{safe_name}.txt");
         let file_path = self.log_directory.join(file_name);
