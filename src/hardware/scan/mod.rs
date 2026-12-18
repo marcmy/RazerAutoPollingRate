@@ -4,6 +4,7 @@
 //! deliberately do not derive `Serialize`.
 
 pub mod layout;
+pub mod wire;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanConnection {

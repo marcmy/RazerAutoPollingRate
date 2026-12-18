@@ -114,10 +114,14 @@ where
         Err(rw_err) if rw_err.retry_query_only => open_with_mode(FeatureAccessMode::QueryOnly)
             .map(|handle| (handle, FeatureAccessMode::QueryOnly))
             .map_err(|q_err| {
-                HidError::Message(format!(
+                let context = format!(
                     "{} (query-only fallback also failed: {})",
                     rw_err.error, q_err.error
-                ))
+                );
+                match q_err.error {
+                    HidError::Win32 { code, .. } => HidError::Win32 { context, code },
+                    _ => HidError::Message(context),
+                }
             }),
         Err(rw_err) => Err(rw_err.error),
     }
@@ -923,12 +927,15 @@ mod win_impl {
                 let caps = session.caps;
                 // Evict failed handle so the next attempt reopens cleanly.
                 guard.remove(path);
-                Err(HidError::Message(format!(
-                    "HidD_SetOutputReport failed (Win32Error={code}, InputReportByteLength={}, OutputReportByteLength={}, FeatureReportByteLength={})",
-                    caps.input_report_byte_length,
-                    caps.output_report_byte_length,
-                    caps.feature_report_byte_length
-                )))
+                Err(HidError::Win32 {
+                    context: format!(
+                        "HidD_SetOutputReport failed (Win32Error={code}, InputReportByteLength={}, OutputReportByteLength={}, FeatureReportByteLength={})",
+                        caps.input_report_byte_length,
+                        caps.output_report_byte_length,
+                        caps.feature_report_byte_length
+                    ),
+                    code,
+                })
             }
         }
 

@@ -5,6 +5,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use razerautopollingrate::hardware::scan::{ScanCollection, ScanTarget};
 use razerautopollingrate::hardware::win_hid::{
@@ -25,6 +26,10 @@ struct State {
     fail_code: Option<u32>,
     inspect_fail_code: Option<u32>,
     describe_fail_code: Option<u32>,
+    open_fail_codes: Vec<(String, u32)>,
+    read_fail_codes: Vec<(String, u32)>,
+    send_fail_code: Option<u32>,
+    silent_sends: usize,
 }
 
 impl State {
@@ -38,8 +43,34 @@ impl State {
         }
     }
 
+    fn send_failure(&self, context: &str) -> Result<(), HidError> {
+        self.failure(context)?;
+        match self.send_fail_code {
+            Some(code) => Err(HidError::Win32 {
+                context: format!("{context} (Win32Error={code})"),
+                code,
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// The failure scripted for one path, if any.
+    fn path_failure(codes: &[(String, u32)], path: &str, context: &str) -> Result<(), HidError> {
+        match codes.iter().find(|(p, _)| p == path) {
+            Some((_, code)) => Err(HidError::Win32 {
+                context: format!("{context} (Win32Error={code})"),
+                code: *code,
+            }),
+            None => Ok(()),
+        }
+    }
+
     fn record_output(&mut self, report: &[u8]) {
         self.sent.push(report.to_vec());
+        if self.silent_sends > 0 {
+            self.silent_sends -= 1;
+            return;
+        }
         let scripted = self
             .output_replies
             .iter()
@@ -85,6 +116,11 @@ impl ScriptedHid {
         s.output_replies.push((request_prefix.to_vec(), replies));
     }
 
+    /// Forgets every scripted output reply, so a request can be scripted again.
+    pub fn clear_output_replies(&self) {
+        self.state.lock().unwrap().output_replies.clear();
+    }
+
     /// From now on every open, send, read and feature call fails with this Win32 code.
     pub fn fail_with(&self, code: u32) {
         self.state.lock().unwrap().fail_code = Some(code);
@@ -98,6 +134,28 @@ impl ScriptedHid {
     /// Only `describe` fails from now on, with this Win32 code.
     pub fn fail_describe_with(&self, code: u32) {
         self.state.lock().unwrap().describe_fail_code = Some(code);
+    }
+
+    /// Opening this one path for input fails from now on, with this Win32 code.
+    pub fn fail_open_with(&self, path: &str, code: u32) {
+        let mut s = self.state.lock().unwrap();
+        s.open_fail_codes.push((path.to_string(), code));
+    }
+
+    /// Reading input from this one path fails from now on, with this Win32 code.
+    pub fn fail_read_with(&self, path: &str, code: u32) {
+        let mut s = self.state.lock().unwrap();
+        s.read_fail_codes.push((path.to_string(), code));
+    }
+
+    /// Only sending output reports fails from now on, with this Win32 code.
+    pub fn fail_send_with(&self, code: u32) {
+        self.state.lock().unwrap().send_fail_code = Some(code);
+    }
+
+    /// The next `count` output reports are recorded but get no reply.
+    pub fn stay_silent_for(&self, count: usize) {
+        self.state.lock().unwrap().silent_sends = count;
     }
 
     /// Every byte string sent (feature and output reports), in order.
@@ -136,6 +194,7 @@ impl ScriptedHid {
 }
 
 struct ScriptedInput {
+    path: String,
     state: Arc<Mutex<State>>,
 }
 
@@ -143,10 +202,13 @@ impl HidInputHandle for ScriptedInput {
     fn read_timeout(&mut self, buf: &mut [u8], timeout_ms: u32) -> Result<usize, HidError> {
         let mut s = self.state.lock().unwrap();
         s.failure("HID ReadFile failed")?;
-        let reply = s
-            .input_queue
-            .pop_front()
-            .ok_or(HidError::Timeout(timeout_ms))?;
+        State::path_failure(&s.read_fail_codes, &self.path, "HID ReadFile failed")?;
+        let Some(reply) = s.input_queue.pop_front() else {
+            // A real read waits this long before it times out.
+            drop(s);
+            std::thread::sleep(Duration::from_millis(u64::from(timeout_ms)));
+            return Err(HidError::Timeout(timeout_ms));
+        };
         let n = reply.len().min(buf.len());
         buf[..n].copy_from_slice(&reply[..n]);
         Ok(n)
@@ -227,15 +289,17 @@ impl HidPlatform for ScriptedHid {
     fn open_input(&self, path: &str) -> Result<Box<dyn HidInputHandle>, HidError> {
         let mut s = self.state.lock().unwrap();
         s.failure(&format!("CreateFileW({path}) failed"))?;
+        State::path_failure(&s.open_fail_codes, path, "CreateFileW failed")?;
         s.opened.push(path.to_string());
         Ok(Box::new(ScriptedInput {
+            path: path.to_string(),
             state: Arc::clone(&self.state),
         }))
     }
 
     fn send_output_report(&self, path: &str, report: &[u8]) -> Result<(), HidError> {
         let mut s = self.state.lock().unwrap();
-        s.failure("HidD_SetOutputReport failed")?;
+        s.send_failure("HidD_SetOutputReport failed")?;
         s.opened.push(path.to_string());
         s.legacy_sent.push(report.to_vec());
         s.record_output(report);
@@ -281,7 +345,7 @@ impl HidPlatform for ScriptedHid {
         _timeout_ms: u32,
     ) -> Result<(), HidError> {
         let mut s = self.state.lock().unwrap();
-        s.failure("HID WriteFile failed")?;
+        s.send_failure("HID WriteFile failed")?;
         s.opened.push(path.to_string());
         s.written.push(report.to_vec());
         s.record_output(report);

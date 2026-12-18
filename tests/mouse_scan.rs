@@ -1,9 +1,18 @@
 mod common;
 
+use std::time::{Duration, Instant};
+
 use common::scripted_hid::ScriptedHid;
+use razerautopollingrate::hardware::pulsar_protocol::{
+    build_command_packet, build_memory_read_packet, build_memory_write_packet,
+};
+use razerautopollingrate::hardware::razer_reports::get_razer_report;
 use razerautopollingrate::hardware::scan::layout::{list_scan_targets, same_device_path};
+use razerautopollingrate::hardware::scan::wire::{CancelFlag, GuardedIo, ScanIoError};
 use razerautopollingrate::hardware::scan::{ScanCollection, ScanConnection, ScanTarget};
-use razerautopollingrate::hardware::win_hid::{HidError, HidPlatform};
+use razerautopollingrate::hardware::win_hid::{
+    open_feature_handle_with_fallback, FeatureAccessMode, HidError, HidOpenFailure, HidPlatform,
+};
 
 const GUID_A: &str = "{4d1e55b2-f16f-11cf-88cb-001111000030}";
 
@@ -423,4 +432,971 @@ impl HidPlatform for ScriptedGhost {
         self.0.open_feature(path)
     }
     fn close_all_output_handles(&self) {}
+}
+
+// ============================================================================
+// Guarded sending
+// ============================================================================
+
+const SHORT: Duration = Duration::from_millis(20);
+
+/// A mouse with a standard mouse collection (index 0) and a vendor-specific one (index 1) that
+/// declares every report ID the allowlist uses.
+fn wire_target(vid: u16, pid: u16) -> ScanTarget {
+    let mut mouse = collection(&mouse_path(vid, pid, 0, "7&1"), Some(0), None, 0x01, 0x02);
+    mouse.feature_len = 91;
+    let mut vendor = vendor_collection(vid, pid, 1);
+    vendor.output_len = 100;
+    vendor.feature_len = 100;
+    vendor.output_ids = vec![0x00, 0x03, 0x08, 0x10, 0x11];
+    vendor.feature_ids = vec![0x00, 0x04, 0x05];
+    target(vid, pid, "S1", vec![mouse, vendor])
+}
+
+fn vendor_collection(vid: u16, pid: u16, mi: u8) -> ScanCollection {
+    let mut c = collection(&mouse_path(vid, pid, mi, "7&1"), Some(mi), None, 0xFF00, 1);
+    c.input_len = 64;
+    c
+}
+
+fn guarded<'a>(hid: &'a ScriptedHid, target: &'a ScanTarget) -> GuardedIo<'a> {
+    GuardedIo::new(hid, target, CancelFlag::default())
+}
+
+fn fake(target: &ScanTarget) -> ScriptedHid {
+    ScriptedHid::new(vec![target.clone()])
+}
+
+fn assert_untouched(hid: &ScriptedHid) {
+    assert!(hid.opened().is_empty(), "opened {:?}", hid.opened());
+    assert!(hid.sent().is_empty(), "sent {:02X?}", hid.sent());
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    Feature,
+    Output,
+}
+
+fn try_send(
+    hid: &ScriptedHid,
+    target: &ScanTarget,
+    kind: Kind,
+    request: &[u8],
+) -> Result<(), ScanIoError> {
+    let col = &target.collections[1];
+    let mut io = guarded(hid, target);
+    match kind {
+        Kind::Feature => io.feature_set(col, request),
+        Kind::Output => io
+            .output_exchange(col, request, SHORT, &mut |_| true)
+            .map(|_| ()),
+    }
+}
+
+fn assert_allowed(vid: u16, pid: u16, kind: Kind, request: &[u8]) {
+    let t = wire_target(vid, pid);
+    let hid = fake(&t);
+    hid.on_output(&[], vec![vec![0x01]]);
+    assert_eq!(
+        try_send(&hid, &t, kind, request),
+        Ok(()),
+        "{vid:04X}:{pid:04X} {request:02X?}"
+    );
+    assert_eq!(hid.sent(), vec![request.to_vec()]);
+}
+
+fn assert_refused(vid: u16, pid: u16, kind: Kind, request: &[u8]) {
+    let t = wire_target(vid, pid);
+    let hid = fake(&t);
+    hid.on_output(&[], vec![vec![0x01]]);
+    assert_eq!(
+        try_send(&hid, &t, kind, request),
+        Err(ScanIoError::NotAllowed),
+        "{vid:04X}:{pid:04X} {kind:?} {request:02X?}"
+    );
+    assert_untouched(&hid);
+}
+
+fn razer_request(class: u8, id: u8, size: u8, arg0: u8) -> Vec<u8> {
+    let mut request = vec![0x00];
+    request.extend(get_razer_report(0x1F, class, id, size, arg0, 0));
+    request
+}
+
+fn padded(command: &[u8], len: usize) -> Vec<u8> {
+    let mut request = command.to_vec();
+    request.resize(len, 0);
+    request
+}
+
+#[test]
+fn allowlist_accepts_each_documented_request_and_nothing_adjacent() {
+    use Kind::{Feature, Output};
+    struct Row {
+        ids: Vec<(u16, u16)>,
+        near_miss: (u16, u16),
+        kind: Kind,
+        request: Vec<u8>,
+        /// Length of the command without its padding.
+        command_len: usize,
+    }
+    let razer = vec![(0x1532, 0x00C1), (0x1532, 0xFFFF)];
+    let pulsar = vec![(0x3710, 0x5406), (0x3710, 0x9999)];
+    let mut sinowealth: Vec<(u16, u16)> = [0x0027, 0x0029, 0x0033, 0x0036, 0x0051, 0x1007]
+        .map(|pid| (0x258A, pid))
+        .to_vec();
+    sinowealth.push((0x3794, 0xA000));
+    let roccat: Vec<(u16, u16)> = [0x2E22, 0x2DC2, 0x2DBE, 0x2DCB, 0x2E24]
+        .map(|pid| (0x1E7D, pid))
+        .to_vec();
+
+    let mut rows = vec![
+        Row {
+            ids: razer.clone(),
+            near_miss: (0x1533, 0x00C1),
+            kind: Feature,
+            request: razer_request(0x00, 0xC0, 0x01, 0x00),
+            command_len: 91,
+        },
+        Row {
+            ids: razer,
+            near_miss: (0x1533, 0x00C1),
+            kind: Feature,
+            request: razer_request(0x00, 0x8E, 0x02, 0x01),
+            command_len: 91,
+        },
+        Row {
+            ids: pulsar.clone(),
+            near_miss: (0x3711, 0x5406),
+            kind: Output,
+            request: build_command_packet(0x0E).to_vec(),
+            command_len: 17,
+        },
+        Row {
+            ids: pulsar,
+            near_miss: (0x3711, 0x5406),
+            kind: Output,
+            request: build_memory_read_packet(0x0000, 2).unwrap().to_vec(),
+            command_len: 17,
+        },
+        Row {
+            ids: vec![(0x0B05, 0x1958), (0x0B05, 0x1816)],
+            near_miss: (0x0B05, 0x1ACE),
+            kind: Output,
+            request: padded(&[0x00, 0x12, 0x04], 65),
+            command_len: 3,
+        },
+        Row {
+            ids: vec![(0x0B05, 0x1ACE), (0x0B05, 0x1AD7)],
+            near_miss: (0x0B05, 0x1ACF),
+            kind: Output,
+            request: padded(&[0x03, 0x12, 0x04], 64),
+            command_len: 3,
+        },
+        Row {
+            ids: sinowealth.clone(),
+            near_miss: (0x258A, 0x0012),
+            kind: Feature,
+            request: vec![0x05, 0x11, 0, 0, 0, 0],
+            command_len: 6,
+        },
+        Row {
+            ids: sinowealth,
+            near_miss: (0x3794, 0x0036),
+            kind: Feature,
+            request: vec![0x05, 0x11, 0, 0, 0, 0],
+            command_len: 6,
+        },
+    ];
+    rows.extend((0..=4).map(|profile| Row {
+        ids: roccat.clone(),
+        near_miss: (0x1E7D, 0x2E23),
+        kind: Feature,
+        request: vec![0x04, profile, 0x80],
+        command_len: 3,
+    }));
+
+    for row in rows {
+        let (kind, request) = (row.kind, &row.request);
+        for (vid, pid) in row.ids {
+            assert_allowed(vid, pid, kind, request);
+            // Zero padding up to the collection's own report length is fine, data is not.
+            assert_allowed(vid, pid, kind, &padded(request, 100));
+            let mut dirty = padded(request, 100);
+            dirty[99] = 1;
+            assert_refused(vid, pid, kind, &dirty);
+
+            assert_allowed(vid, pid, kind, &request[..row.command_len]);
+            assert_refused(vid, pid, kind, &request[..row.command_len - 1]);
+            assert_refused(vid, pid, kind, &[]);
+            let other_kind = if kind == Feature { Output } else { Feature };
+            assert_refused(vid, pid, other_kind, request);
+            for i in 0..request.len() {
+                // Roccat's profile byte has five allowed values; 0x40 leaves all of them.
+                let mut changed = request.clone();
+                changed[i] ^= 0x40;
+                assert_refused(vid, pid, kind, &changed);
+            }
+        }
+        assert_refused(row.near_miss.0, row.near_miss.1, kind, request);
+    }
+    assert_refused(0x1E7D, 0x2E22, Feature, &[0x04, 0x05, 0x80]);
+}
+
+#[test]
+fn valid_checksums_do_not_make_other_commands_allowed() {
+    // Setters that pair with the two allowed Razer reads.
+    for request in [
+        razer_request(0x00, 0x40, 0x01, 0x01),
+        razer_request(0x00, 0x0E, 0x02, 0x01),
+    ] {
+        assert_refused(0x1532, 0x00C1, Kind::Feature, &request);
+    }
+    for packet in [
+        build_memory_write_packet(0x0000, &[0x01, 0x54]).unwrap(),
+        build_memory_read_packet(0x0000, 3).unwrap(),
+        build_memory_read_packet(0x00B5, 2).unwrap(),
+        build_command_packet(0x07),
+    ] {
+        assert_refused(0x3710, 0x5406, Kind::Output, &packet);
+    }
+}
+
+#[test]
+fn firmware_update_command_is_never_allowed() {
+    for pid in [0x0027, 0x0029, 0x0033, 0x0036, 0x0051, 0x1007] {
+        for kind in [Kind::Feature, Kind::Output] {
+            assert_refused(0x258A, pid, kind, &[0x05, 0x75, 0, 0, 0, 0]);
+        }
+    }
+}
+
+#[test]
+fn unknown_vendor_can_send_nothing() {
+    for request in [
+        razer_request(0x00, 0xC0, 0x01, 0x00),
+        build_command_packet(0x0E).to_vec(),
+        padded(&[0x00, 0x12, 0x04], 65),
+        vec![0x05, 0x11, 0, 0, 0, 0],
+        vec![0x04, 0x00, 0x80],
+    ] {
+        assert_refused(0x1038, 0x1234, Kind::Feature, &request);
+        assert_refused(0x1038, 0x1234, Kind::Output, &request);
+    }
+    let t = wire_target(0x1038, 0x1234);
+    let hid = fake(&t);
+    assert_eq!(
+        guarded(&hid, &t).hidpp_request(&t.collections[1], 0xFF, 0x0000, 1, [0, 0, 0x5A]),
+        Err(ScanIoError::NotAllowed)
+    );
+    assert_untouched(&hid);
+}
+
+#[test]
+fn only_the_targets_own_collections_are_used() {
+    let other_mouse = wire_target(0x1532, 0x00B3);
+    for vid in [0x1532, 0x3710, 0x046D] {
+        let picked = wire_target(vid, 0x00C1);
+        let hid = ScriptedHid::new(vec![picked.clone(), other_mouse.clone()]);
+        let mut io = guarded(&hid, &picked);
+        // The right path with invented facts is not one of the target's collections either.
+        let mut forged = picked.collections[0].clone();
+        forged.usage_page = 0xFF00;
+        forged.output_len = 100;
+        forged.output_ids = vec![0x08, 0x11];
+
+        for col in [&other_mouse.collections[1], &forged] {
+            assert_eq!(
+                io.feature_set(col, &razer_request(0x00, 0xC0, 0x01, 0x00)),
+                Err(ScanIoError::NotAllowed)
+            );
+            assert_eq!(io.feature_get(col, 0, 91), Err(ScanIoError::NotAllowed));
+            assert_eq!(
+                io.output_exchange(col, &build_command_packet(0x0E), SHORT, &mut |_| true),
+                Err(ScanIoError::NotAllowed)
+            );
+            assert_eq!(
+                io.hidpp_request(col, 0xFF, 0x0000, 1, [0, 0, 0x5A]),
+                Err(ScanIoError::NotAllowed)
+            );
+        }
+        assert_untouched(&hid);
+    }
+}
+
+#[test]
+fn output_reports_go_only_to_vendor_collections_and_features_to_any() {
+    let mut t = wire_target(0x3710, 0x9999);
+    t.collections[0].output_len = 17;
+    t.collections[0].output_ids = vec![0x08];
+    let hid = fake(&t);
+    assert_eq!(
+        guarded(&hid, &t).output_exchange(
+            &t.collections[0],
+            &build_command_packet(0x0E),
+            SHORT,
+            &mut |_| true
+        ),
+        Err(ScanIoError::NotAllowed)
+    );
+    assert_untouched(&hid);
+
+    let t = wire_target(0x1532, 0x00C1);
+    let hid = fake(&t);
+    guarded(&hid, &t)
+        .feature_set(&t.collections[0], &razer_request(0x00, 0xC0, 0x01, 0x00))
+        .unwrap();
+    assert_eq!(hid.sent().len(), 1);
+}
+
+#[test]
+fn requests_the_collection_cannot_carry_are_refused() {
+    let refused = |change: &dyn Fn(&mut ScanCollection)| {
+        for (vid, kind, request) in [
+            (0x1532, Kind::Feature, razer_request(0x00, 0xC0, 0x01, 0x00)),
+            (0x3710, Kind::Output, build_command_packet(0x0E).to_vec()),
+        ] {
+            let mut t = wire_target(vid, 0x9999);
+            change(&mut t.collections[1]);
+            let hid = fake(&t);
+            assert_eq!(
+                try_send(&hid, &t, kind, &request),
+                Err(ScanIoError::NotAllowed)
+            );
+            assert_untouched(&hid);
+        }
+    };
+    // The mouse could receive the command cut short.
+    refused(&|c| {
+        c.feature_len = 8;
+        c.output_len = 8;
+    });
+    refused(&|c| {
+        c.feature_ids = vec![0x05];
+        c.output_ids = vec![0x05];
+    });
+    // The layout could not be read, so nothing says what this collection accepts.
+    refused(&|c| c.read_error = Some(0));
+}
+
+#[test]
+fn undeclared_feature_report_is_not_read() {
+    let mut t = wire_target(0x1E7D, 0x2E22);
+    t.collections.push(vendor_collection(0x1E7D, 0x2E22, 2));
+    t.collections[2].read_error = Some(5);
+    let hid = fake(&t);
+    hid.on_feature(&[], &[0x05, 0x06, 0x03]);
+    let mut io = guarded(&hid, &t);
+
+    // Not declared; declares no IDs, so only 0; IDs could not be read.
+    for (col, id) in [(1, 0x06), (0, 0x05), (2, 0x00)] {
+        assert_eq!(
+            io.feature_get(&t.collections[col], id, 3),
+            Err(ScanIoError::NotAllowed)
+        );
+    }
+    assert_untouched(&hid);
+
+    assert!(io.feature_get(&t.collections[0], 0x00, 3).is_ok());
+    assert_eq!(
+        io.feature_get(&t.collections[1], 0x05, 3),
+        Ok(vec![0x05, 0x06, 0x03])
+    );
+    assert!(hid.sent().is_empty());
+}
+
+#[test]
+fn listeners_open_first_and_only_on_vendor_collections() {
+    let mut t = wire_target(0x3710, 0x9999);
+    let keyboard_path = mouse_path(0x3710, 0x9999, 2, "7&1");
+    t.collections
+        .push(collection(&keyboard_path, Some(2), None, 0x01, 0x06));
+    t.collections.push(vendor_collection(0x3710, 0x9999, 3));
+    let hid = fake(&t);
+    hid.on_output(&[0x08], vec![vec![0x08, 0x0E]]);
+
+    try_send(&hid, &t, Kind::Output, &build_command_packet(0x0E)).unwrap();
+
+    let (vendor, second) = (&t.collections[1].path, &t.collections[3].path);
+    // The last one is the send.
+    assert_eq!(hid.opened(), [vendor, second, vendor].map(String::clone));
+}
+
+#[test]
+fn one_unusable_listener_does_not_stop_the_others() {
+    let mut t = wire_target(0x3710, 0x9999);
+    t.collections.push(vendor_collection(0x3710, 0x9999, 3));
+    let (first, second) = (&t.collections[1].path, &t.collections[2].path);
+    let request = build_command_packet(0x0E);
+    let device = || {
+        let hid = fake(&t);
+        hid.on_output(&[0x08], vec![vec![0x08, 0x0E]]);
+        hid
+    };
+
+    let hid = device();
+    hid.fail_open_with(first, 5);
+    assert_eq!(try_send(&hid, &t, Kind::Output, &request), Ok(()));
+
+    let hid = device();
+    hid.fail_read_with(first, 5);
+    assert_eq!(try_send(&hid, &t, Kind::Output, &request), Ok(()));
+
+    let hid = device();
+    hid.fail_open_with(first, 5);
+    hid.fail_open_with(second, 5);
+    assert!(matches!(
+        try_send(&hid, &t, Kind::Output, &request),
+        Err(ScanIoError::Open(_))
+    ));
+    assert!(hid.sent().is_empty());
+
+    let hid = device();
+    hid.fail_open_with(second, 1167);
+    assert_eq!(
+        try_send(&hid, &t, Kind::Output, &request),
+        Err(ScanIoError::Unplugged)
+    );
+    assert!(hid.sent().is_empty());
+
+    let hid = device();
+    hid.fail_read_with(first, 5);
+    hid.fail_read_with(second, 5);
+    assert!(matches!(
+        try_send(&hid, &t, Kind::Output, &request),
+        Err(ScanIoError::Transport(_))
+    ));
+    assert_eq!(hid.sent().len(), 1);
+}
+
+#[test]
+fn unfamiliar_mice_use_write_file() {
+    for (vid, pid, request) in [
+        (0x0B05, 0x1958, padded(&[0x00, 0x12, 0x04], 65)),
+        (0x3710, 0x9999, build_command_packet(0x0E).to_vec()),
+    ] {
+        let t = wire_target(vid, pid);
+        let hid = fake(&t);
+        hid.on_output(&[], vec![vec![0x01]]);
+        try_send(&hid, &t, Kind::Output, &request).unwrap();
+        assert_eq!(hid.sent_by_write_output_report(), vec![request]);
+        assert!(hid.sent_by_send_output_report().is_empty());
+    }
+
+    // Logitech, here with a product ID that is a known Pulsar one.
+    let t = wire_target(0x046D, 0x5406);
+    let hid = fake(&t);
+    hid.on_output(&[0x11, 0xFF, 0x00, 0x1B], vec![hidpp(0xFF, 0, 0x1B, &[4])]);
+    guarded(&hid, &t)
+        .hidpp_request(&t.collections[1], 0xFF, 0x0000, 1, [0, 0, 0x5A])
+        .unwrap();
+    assert_eq!(hid.sent_by_write_output_report().len(), 1);
+    assert!(hid.sent_by_send_output_report().is_empty());
+
+    // Mice the app already drives keep the transport it already uses for them.
+    for pid in [0x5406, 0x3414, 0x3524] {
+        let t = wire_target(0x3710, pid);
+        let hid = fake(&t);
+        hid.on_output(&[], vec![vec![0x01]]);
+        let request = build_command_packet(0x0E);
+        try_send(&hid, &t, Kind::Output, &request).unwrap();
+        assert_eq!(hid.sent_by_send_output_report(), vec![request.to_vec()]);
+        assert!(hid.sent_by_write_output_report().is_empty());
+    }
+}
+
+#[test]
+fn gives_up_after_three_tries_then_reports_no_reply() {
+    let t = wire_target(0x3710, 0x9999);
+    let hid = fake(&t);
+    // Something answers every time, but never what was asked for.
+    hid.on_output(&[], vec![vec![0x08, 0x04]]);
+    let request = build_command_packet(0x0E);
+    let mut seen = 0;
+    let started = Instant::now();
+
+    let result =
+        guarded(&hid, &t).output_exchange(&t.collections[1], &request, SHORT, &mut |reply| {
+            seen += 1;
+            reply.starts_with(&[0x08, 0x0E])
+        });
+
+    assert_eq!(result, Err(ScanIoError::NoReply));
+    assert_eq!(hid.sent(), vec![request.to_vec(); 3]);
+    assert_eq!(seen, 3);
+    assert!(started.elapsed() >= SHORT * 3);
+}
+
+#[test]
+fn a_reply_to_a_later_try_is_returned_without_further_sends() {
+    let t = wire_target(0x3710, 0x9999);
+    let hid = fake(&t);
+    hid.stay_silent_for(1);
+    hid.on_output(&[], vec![vec![0x08, 0x04], vec![0x08, 0x0E]]);
+    let result = guarded(&hid, &t).output_exchange(
+        &t.collections[1],
+        &build_command_packet(0x0E),
+        SHORT,
+        &mut |reply| reply.starts_with(&[0x08, 0x0E]),
+    );
+    assert_eq!(result, Ok(vec![0x08, 0x0E]));
+    assert_eq!(hid.sent().len(), 2);
+}
+
+#[test]
+fn cancel_stops_before_the_next_send() {
+    // Cancelled during the first try: no second send.
+    let t = wire_target(0x3710, 0x9999);
+    let hid = fake(&t);
+    hid.on_output(&[], vec![vec![0x08, 0x04]]);
+    let cancel = CancelFlag::default();
+    let mut io = GuardedIo::new(&hid, &t, cancel.clone());
+    let request = build_command_packet(0x0E);
+    let result = io.output_exchange(&t.collections[1], &request, SHORT, &mut |_| {
+        cancel.cancel();
+        false
+    });
+    assert_eq!(result, Err(ScanIoError::Cancelled));
+    assert_eq!(hid.sent().len(), 1);
+    assert!(cancel.is_cancelled());
+
+    // Already cancelled: nothing is sent or opened at all.
+    let opened = hid.opened().len();
+    let result = io.output_exchange(&t.collections[1], &request, SHORT, &mut |_| true);
+    assert_eq!(result, Err(ScanIoError::Cancelled));
+    assert_eq!(hid.sent().len(), 1);
+    assert_eq!(hid.opened().len(), opened);
+
+    let t = wire_target(0x258A, 0x0036);
+    let hid = fake(&t);
+    let mut io = GuardedIo::new(&hid, &t, cancel);
+    let col = &t.collections[1];
+    assert_eq!(
+        io.feature_set(col, &[0x05, 0x11, 0, 0, 0, 0]),
+        Err(ScanIoError::Cancelled)
+    );
+    assert_eq!(io.feature_get(col, 0x04, 100), Err(ScanIoError::Cancelled));
+    assert_untouched(&hid);
+}
+
+#[test]
+fn cancel_interrupts_a_long_wait() {
+    let t = wire_target(0x3710, 0x9999);
+    let hid = fake(&t);
+    let cancel = CancelFlag::default();
+    let remote = cancel.clone();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        remote.cancel();
+    });
+    let started = Instant::now();
+    let result = GuardedIo::new(&hid, &t, cancel).output_exchange(
+        &t.collections[1],
+        &build_command_packet(0x0E),
+        Duration::from_secs(5),
+        &mut |_| true,
+    );
+    canceller.join().unwrap();
+    assert_eq!(result, Err(ScanIoError::Cancelled));
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn unplugged_mouse_is_reported_as_unplugged() {
+    let request = build_command_packet(0x0E);
+    for code in [1167, 433, 2] {
+        for pid in [0x5406, 0x9999] {
+            let t = wire_target(0x3710, pid);
+            let hid = fake(&t);
+            hid.fail_with(code);
+            assert_eq!(
+                try_send(&hid, &t, Kind::Output, &request),
+                Err(ScanIoError::Unplugged)
+            );
+
+            // Unplugged while waiting for the reply.
+            let hid = fake(&t);
+            hid.fail_read_with(&t.collections[1].path, code);
+            assert_eq!(
+                try_send(&hid, &t, Kind::Output, &request),
+                Err(ScanIoError::Unplugged)
+            );
+            assert_eq!(hid.sent().len(), 1);
+
+            // Unplugged between opening the listener and sending.
+            let hid = fake(&t);
+            hid.fail_send_with(code);
+            assert_eq!(
+                try_send(&hid, &t, Kind::Output, &request),
+                Err(ScanIoError::Unplugged)
+            );
+        }
+
+        let t = wire_target(0x258A, 0x0036);
+        let hid = fake(&t);
+        hid.fail_with(code);
+        let mut io = guarded(&hid, &t);
+        let col = &t.collections[1];
+        assert_eq!(
+            io.feature_set(col, &[0x05, 0x11, 0, 0, 0, 0]),
+            Err(ScanIoError::Unplugged)
+        );
+        assert_eq!(io.feature_get(col, 0x04, 100), Err(ScanIoError::Unplugged));
+    }
+
+    // Any other code is an ordinary failure.
+    let t = wire_target(0x258A, 0x0036);
+    let hid = fake(&t);
+    hid.fail_with(5);
+    assert!(matches!(
+        guarded(&hid, &t).feature_get(&t.collections[1], 0x04, 100),
+        Err(ScanIoError::Open(_))
+    ));
+}
+
+#[test]
+fn unplugged_code_survives_the_query_only_fallback() {
+    let err = open_feature_handle_with_fallback(|mode| {
+        let code = match mode {
+            FeatureAccessMode::ReadWrite => 5,
+            FeatureAccessMode::QueryOnly => 1167,
+        };
+        Err::<usize, _>(HidOpenFailure {
+            retry_query_only: mode == FeatureAccessMode::ReadWrite,
+            error: HidError::Win32 {
+                context: format!("code {code}"),
+                code,
+            },
+        })
+    })
+    .unwrap_err();
+    assert!(matches!(err, HidError::Win32 { code: 1167, .. }));
+    assert_eq!(
+        err.to_string(),
+        "code 5 (query-only fallback also failed: code 1167)"
+    );
+}
+
+/// A 20-byte HID++ long report.
+fn hidpp(device: u8, feature_index: u8, function: u8, payload: &[u8]) -> Vec<u8> {
+    let mut report = vec![0x11, device, feature_index, function];
+    report.extend(payload);
+    padded(&report, 20)
+}
+
+/// Scripts the root feature's answer to "which index has this feature?".
+fn on_lookup(hid: &ScriptedHid, device: u8, feature: u16, replies: Vec<Vec<u8>>) {
+    let [hi, lo] = feature.to_be_bytes();
+    hid.on_output(&[0x11, device, 0x00, 0x0B, hi, lo], replies);
+}
+
+fn lookup(
+    io: &mut GuardedIo<'_>,
+    col: &ScanCollection,
+    device: u8,
+    feature: u16,
+) -> Result<[u8; 16], ScanIoError> {
+    let [hi, lo] = feature.to_be_bytes();
+    io.hidpp_request(col, device, 0x0000, 0, [hi, lo, 0])
+}
+
+#[test]
+fn hidpp_request_uses_the_index_learned_from_the_mouse() {
+    let t = wire_target(0x046D, 0xC094);
+    let col = &t.collections[1];
+    let hid = fake(&t);
+    on_lookup(&hid, 1, 0x8060, vec![hidpp(1, 0, 0x0B, &[9])]);
+    hid.on_output(&[0x11, 1, 9, 0x1B], vec![hidpp(1, 9, 0x1B, &[2])]);
+    let mut io = guarded(&hid, &t);
+
+    assert_eq!(lookup(&mut io, col, 1, 0x8060).unwrap()[0], 9);
+    assert_eq!(
+        io.hidpp_request(col, 1, 0x8060, 1, [0; 3]).unwrap()[..2],
+        [2, 0]
+    );
+    assert_eq!(
+        hid.sent(),
+        vec![hidpp(1, 0, 0x0B, &[0x80, 0x60]), hidpp(1, 9, 0x1B, &[])]
+    );
+}
+
+#[test]
+fn hidpp_setter_is_rejected() {
+    let t = wire_target(0x046D, 0xC094);
+    let col = &t.collections[1];
+    let hid = fake(&t);
+    let features = [(0x0001, 1), (0x0005, 2), (0x8060, 9), (0x8061, 10)];
+    for (feature, index) in features {
+        on_lookup(&hid, 1, feature, vec![hidpp(1, 0, 0x0B, &[index])]);
+    }
+    let mut io = guarded(&hid, &t);
+    for (feature, _) in features {
+        lookup(&mut io, col, 1, feature).unwrap();
+    }
+    let (sent, opened) = (hid.sent().len(), hid.opened().len());
+
+    // Every function outside the table, including ones that do not fit the 4-bit field.
+    for (feature, first_refused) in [
+        (0x0000, 2),
+        (0x0001, 2),
+        (0x0005, 3),
+        (0x8060, 2),
+        (0x8061, 0),
+        (0x0003, 0),
+    ] {
+        for function in first_refused..=u8::MAX {
+            assert_eq!(
+                io.hidpp_request(col, 1, feature, function, [0; 3]),
+                Err(ScanIoError::NotAllowed),
+                "{feature:04X} function {function}"
+            );
+        }
+    }
+    // Parameters a function does not take are padding, and padding must be zero.
+    for (feature, function, params) in [
+        (0x0000, 0, [0x80, 0x60, 1]),
+        (0x0000, 1, [1, 0, 0x5A]),
+        (0x0000, 1, [0, 1, 0x5A]),
+        (0x0001, 0, [1, 0, 0]),
+        (0x0001, 1, [1, 1, 0]),
+        (0x0005, 0, [1, 0, 0]),
+        (0x0005, 1, [1, 0, 1]),
+        (0x0005, 2, [1, 0, 0]),
+        (0x8060, 0, [1, 0, 0]),
+        (0x8060, 1, [1, 0, 0]),
+    ] {
+        assert_eq!(
+            io.hidpp_request(col, 1, feature, function, params),
+            Err(ScanIoError::NotAllowed),
+            "{feature:04X} function {function} {params:?}"
+        );
+    }
+    for device in [7, 8, 0x80, 0xFE] {
+        assert_eq!(
+            io.hidpp_request(col, device, 0x0000, 1, [0, 0, 0x5A]),
+            Err(ScanIoError::NotAllowed)
+        );
+    }
+    assert_eq!((hid.sent().len(), hid.opened().len()), (sent, opened));
+}
+
+#[test]
+fn every_documented_hidpp_request_is_sent() {
+    let t = wire_target(0x046D, 0xC094);
+    let col = &t.collections[1];
+    for device in [0xFF, 0, 1, 2, 3, 4, 5, 6] {
+        let hid = fake(&t);
+        let mut io = guarded(&hid, &t);
+        for (feature, index) in [(0x0001, 1), (0x0005, 2), (0x8060, 9)] {
+            on_lookup(
+                &hid,
+                device,
+                feature,
+                vec![hidpp(device, 0, 0x0B, &[index])],
+            );
+            lookup(&mut io, col, device, feature).unwrap();
+        }
+        for (feature, index, function, params) in [
+            (0x0000, 0, 1, [0, 0, 0x5A]),
+            (0x0001, 1, 0, [0, 0, 0]),
+            (0x0001, 1, 1, [7, 0, 0]),
+            (0x0005, 2, 0, [0, 0, 0]),
+            (0x0005, 2, 1, [16, 0, 0]),
+            (0x0005, 2, 2, [0, 0, 0]),
+            (0x8060, 9, 0, [0, 0, 0]),
+            (0x8060, 9, 1, [0, 0, 0]),
+        ] {
+            let request = hidpp(device, index, (function << 4) | 0x0B, &params);
+            hid.on_output(&request, vec![request.clone()]);
+            io.hidpp_request(col, device, feature, function, params)
+                .unwrap();
+            assert_eq!(hid.sent().last(), Some(&request));
+        }
+    }
+}
+
+#[test]
+fn raw_hidpp_requests_are_refused() {
+    // Even ones hidpp_request would send: it alone tracks what each index means.
+    for request in [
+        hidpp(0xFF, 0, 0x1B, &[0, 0, 0x5A]),
+        hidpp(0xFF, 0, 0x0B, &[0x80, 0x60]),
+        hidpp(0xFF, 9, 0x2B, &[1]),
+        vec![0x10, 0xFF, 0x80, 0x00, 0, 0, 0],
+    ] {
+        assert_refused(0x046D, 0xC094, Kind::Output, &request);
+        assert_refused(0x046D, 0xC094, Kind::Feature, &request);
+    }
+}
+
+#[test]
+fn unlearned_hidpp_index_is_rejected() {
+    let mut t = wire_target(0x046D, 0xC094);
+    let mut second = t.collections[1].clone();
+    second.path = mouse_path(0x046D, 0xC094, 2, "7&1");
+    second.interface = Some(2);
+    t.collections.push(second);
+    let col = &t.collections[1];
+    let assert_unknown =
+        |io: &mut GuardedIo<'_>, col: &ScanCollection, device: u8, feature: u16| {
+            assert_eq!(
+                io.hidpp_request(col, device, feature, 0, [0; 3]),
+                Err(ScanIoError::NotAllowed)
+            );
+        };
+
+    let hid = fake(&t);
+    on_lookup(&hid, 1, 0x8060, vec![hidpp(1, 0, 0x0B, &[9])]);
+    on_lookup(&hid, 2, 0x8060, vec![hidpp(2, 0, 0x0B, &[0])]);
+    on_lookup(&hid, 3, 0x8060, vec![hidpp(3, 0, 0x0B, &[0x80])]);
+    let mut io = guarded(&hid, &t);
+    assert_unknown(&mut io, col, 1, 0x8060);
+    assert_untouched(&hid);
+
+    lookup(&mut io, col, 1, 0x8060).unwrap();
+    // Another device index, another collection and another feature were not asked.
+    assert_unknown(&mut io, col, 0xFF, 0x8060);
+    assert_unknown(&mut io, &t.collections[2], 1, 0x8060);
+    assert_unknown(&mut io, col, 1, 0x0005);
+    // Index 0 means the feature is absent.
+    assert_eq!(lookup(&mut io, col, 2, 0x8060).unwrap()[0], 0);
+    assert_unknown(&mut io, col, 2, 0x8060);
+    // From 0x80 up, older receivers read this byte as a register command.
+    lookup(&mut io, col, 3, 0x8060).unwrap();
+    assert_unknown(&mut io, col, 3, 0x8060);
+    assert_eq!(hid.sent().len(), 3);
+
+    // What one scan learned is not carried into another.
+    assert_unknown(&mut guarded(&hid, &t), col, 1, 0x8060);
+}
+
+#[test]
+fn a_later_absent_answer_forgets_the_index() {
+    let t = wire_target(0x046D, 0xC094);
+    let col = &t.collections[1];
+    let hid = fake(&t);
+    let mut io = guarded(&hid, &t);
+    for index in [9, 0] {
+        hid.clear_output_replies();
+        on_lookup(&hid, 1, 0x8060, vec![hidpp(1, 0, 0x0B, &[index])]);
+        assert_eq!(lookup(&mut io, col, 1, 0x8060).unwrap()[0], index);
+    }
+    assert_eq!(
+        io.hidpp_request(col, 1, 0x8060, 1, [0; 3]),
+        Err(ScanIoError::NotAllowed)
+    );
+}
+
+#[test]
+fn hidpp_ignores_replies_that_do_not_echo_the_request() {
+    let t = wire_target(0x046D, 0xC094);
+    let hid = fake(&t);
+    let mut short = hidpp(1, 0, 0x0B, &[7]);
+    short.truncate(19);
+    let mut other_report = hidpp(1, 0, 0x0B, &[7]);
+    other_report[0] = 0x12;
+    let mut replies = vec![
+        hidpp(2, 0, 0x0B, &[7]),             // another device
+        hidpp(1, 3, 0x0B, &[7]),             // another feature
+        hidpp(1, 0, 0x1B, &[7]),             // another function
+        hidpp(1, 0, 0x01, &[7]),             // other software
+        hidpp(1, 0xFF, 0x00, &[0x01, 0x05]), // an error for other software
+        hidpp(1, 0xFF, 0x03, &[0x0B, 0x05]), // an error for another feature
+        hidpp(2, 0xFF, 0x00, &[0x0B, 0x05]), // an error for another device
+        vec![0x11],
+    ];
+    replies.extend([short, other_report, hidpp(1, 0, 0x0B, &[9])]);
+    on_lookup(&hid, 1, 0x8060, replies);
+
+    let reply = lookup(&mut guarded(&hid, &t), &t.collections[1], 1, 0x8060);
+
+    assert_eq!(reply.unwrap()[0], 9);
+    assert_eq!(hid.sent().len(), 1);
+}
+
+#[test]
+fn hidpp_error_reply_fails_at_once() {
+    // HID++ 2.0 errors use 0xFF. HID++ 1.0 receivers use 0x8F, usually in a short report.
+    for reply in [
+        hidpp(1, 0xFF, 0x00, &[0x0B, 0x05]),
+        hidpp(1, 0x8F, 0x00, &[0x0B, 0x08]),
+        vec![0x10, 1, 0x8F, 0x00, 0x0B, 0x08, 0x00],
+    ] {
+        let t = wire_target(0x046D, 0xC094);
+        let col = &t.collections[1];
+        let hid = fake(&t);
+        on_lookup(&hid, 1, 0x8060, vec![reply]);
+        let mut io = guarded(&hid, &t);
+        assert!(matches!(
+            lookup(&mut io, col, 1, 0x8060),
+            Err(ScanIoError::Transport(_))
+        ));
+        assert_eq!(hid.sent().len(), 1);
+        assert_eq!(
+            io.hidpp_request(col, 1, 0x8060, 1, [0; 3]),
+            Err(ScanIoError::NotAllowed)
+        );
+    }
+}
+
+#[test]
+fn hidpp_needs_a_vendor_collection_that_carries_long_reports() {
+    let refused = |change: &dyn Fn(&mut ScanCollection)| {
+        let mut t = wire_target(0x046D, 0xC094);
+        change(&mut t.collections[1]);
+        let hid = fake(&t);
+        assert_eq!(
+            guarded(&hid, &t).hidpp_request(&t.collections[1], 0xFF, 0x0000, 1, [0, 0, 0x5A]),
+            Err(ScanIoError::NotAllowed)
+        );
+        assert_untouched(&hid);
+    };
+    refused(&|c| c.output_ids = vec![0x10]);
+    refused(&|c| c.output_ids = vec![]);
+    refused(&|c| c.output_len = 7);
+    refused(&|c| c.usage_page = 0x0C);
+    refused(&|c| c.read_error = Some(0));
+}
+
+/// A root reply names no feature, so a late answer to one lookup looks like the answer to the
+/// next. Believing it would send a command to the wrong feature, where the same function number
+/// may be a setter.
+#[test]
+fn late_lookup_reply_is_not_taken_for_the_next_lookup() {
+    let t = wire_target(0x046D, 0xC094);
+    let col = &t.collections[1];
+    let hid = fake(&t);
+    hid.stay_silent_for(1);
+    // Two sends, so two replies. The second stays queued when the first is accepted.
+    on_lookup(&hid, 1, 0x0001, vec![hidpp(1, 0, 0x0B, &[3]); 2]);
+    on_lookup(&hid, 1, 0x8060, vec![hidpp(1, 0, 0x0B, &[9])]);
+    let mut io = guarded(&hid, &t);
+
+    assert_eq!(lookup(&mut io, col, 1, 0x0001).unwrap()[0], 3);
+    assert_eq!(hid.sent().len(), 2);
+    assert_eq!(lookup(&mut io, col, 1, 0x8060).unwrap()[0], 9);
+    assert_eq!(hid.sent().len(), 3);
+}
+
+#[test]
+fn two_features_claiming_one_index_are_both_refused() {
+    let t = wire_target(0x046D, 0xC094);
+    let col = &t.collections[1];
+    let hid = fake(&t);
+    on_lookup(&hid, 1, 0x0005, vec![hidpp(1, 0, 0x0B, &[3])]);
+    on_lookup(&hid, 1, 0x8060, vec![hidpp(1, 0, 0x0B, &[3])]);
+    let mut io = guarded(&hid, &t);
+
+    lookup(&mut io, col, 1, 0x0005).unwrap();
+    assert!(matches!(
+        lookup(&mut io, col, 1, 0x8060),
+        Err(ScanIoError::Transport(_))
+    ));
+    for feature in [0x0005, 0x8060] {
+        assert_eq!(
+            io.hidpp_request(col, 1, feature, 0, [0; 3]),
+            Err(ScanIoError::NotAllowed)
+        );
+    }
 }
