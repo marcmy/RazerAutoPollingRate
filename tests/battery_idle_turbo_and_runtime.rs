@@ -8,6 +8,9 @@ use razerautopollingrate::app::controller::{
     VerifiedWirelessState, WirelessWaitInput, INACTIVE_SCREEN_MAX_CHECK_ATTEMPTS,
 };
 
+use razerautopollingrate::app::state::{
+    DetectedDeviceIdentity, PollingFailure, PollingFailureKind, RuntimeStatus,
+};
 use razerautopollingrate::config::app_config::DetectionMode;
 use razerautopollingrate::config::rules::parse_process_config;
 use razerautopollingrate::hardware::activity::MouseActivityTracker;
@@ -1814,4 +1817,70 @@ fn inactive_screen_stops_rechecks_after_settled_check_and_bounds_failed_retries(
     assert!(checks.retry_pending());
     checks.reset();
     assert_eq!(checks, InactiveScreenChecks::default());
+}
+
+#[test]
+fn polling_failure_preserves_detected_device_and_distinguishes_discovery_vs_hid_transaction() {
+    let mut rt = RuntimeStatus::default();
+    let mut norm = MouseStatusNormalizer::new();
+
+    // 1. True discovery failure (no supported mouse found) clears identity -> standard not-found text
+    rt.apply_polling_failure(&PollingFailure {
+        kind: PollingFailureKind::Discovery,
+        message: "No supported Razer or Pulsar polling-rate mouse found".into(),
+        detected: None,
+    });
+    assert!(rt.device_name.is_none());
+    assert_eq!(rt.error_kind, Some(PollingFailureKind::Discovery));
+    assert_eq!(
+        rt.normalized_mouse_status_text(&mut norm),
+        NO_SUPPORTED_MOUSE_FOUND
+    );
+    assert!(rt.mouse_status_tooltip().contains("Discovery failure:"));
+
+    // 2. HID open failure on detected DeathAdder V4 Pro wireless (1532:00BF) preserves identity!
+    rt.apply_polling_failure(&PollingFailure {
+        kind: PollingFailureKind::HidOpen,
+        message: "CreateFileW failed: Access is denied".into(),
+        detected: Some(DetectedDeviceIdentity {
+            backend: "razer".into(),
+            device_name: "Razer DeathAdder V4 Pro".into(),
+            connection: None,
+            vendor_id: RAZER_VENDOR_ID,
+            product_id: 0x00BF,
+        }),
+    });
+    assert_eq!(rt.device_name.as_deref(), Some("Razer DeathAdder V4 Pro"));
+    assert_eq!(rt.detected_vendor_id, Some(RAZER_VENDOR_ID));
+    assert_eq!(rt.detected_product_id, Some(0x00BF));
+    assert_eq!(rt.error_kind, Some(PollingFailureKind::HidOpen));
+    assert_eq!(
+        rt.normalized_mouse_status_text(&mut norm),
+        "Mouse: Razer DeathAdder V4 Pro · HID open failed"
+    );
+    let open_tip = rt.mouse_status_tooltip();
+    assert!(open_tip.contains("HID open failure (1532:00BF)"));
+    assert!(open_tip.contains("Access is denied"));
+
+    // 3. HID transaction failure on detected DeathAdder V4 Pro wired (1532:00BE) preserves identity!
+    rt.apply_polling_failure(&PollingFailure {
+        kind: PollingFailureKind::HidTransaction,
+        message: "HidD_GetFeature failed (Win32Error=23, access=query-only)".into(),
+        detected: Some(DetectedDeviceIdentity {
+            backend: "razer".into(),
+            device_name: "Razer DeathAdder V4 Pro".into(),
+            connection: None,
+            vendor_id: RAZER_VENDOR_ID,
+            product_id: 0x00BE,
+        }),
+    });
+    assert_eq!(rt.device_name.as_deref(), Some("Razer DeathAdder V4 Pro"));
+    assert_eq!(rt.error_kind, Some(PollingFailureKind::HidTransaction));
+    assert_eq!(
+        rt.normalized_mouse_status_text(&mut norm),
+        "Mouse: Razer DeathAdder V4 Pro · HID transaction failed"
+    );
+    let tx_tip = rt.mouse_status_tooltip();
+    assert!(tx_tip.contains("HID transaction failure (1532:00BE)"));
+    assert!(tx_tip.contains("HidD_GetFeature failed"));
 }

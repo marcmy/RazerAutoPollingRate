@@ -251,3 +251,17 @@ pub fn classify_known_mouse(
     }
     None
 }
+
+pub fn known_mouse_display_name(identity: &MouseIdentity) -> Option<&'static str> {
+    match identity.backend {
+        MouseBackendKind::Razer => razer_device_spec(identity.product_id).map(|s| s.name),
+        MouseBackendKind::Pulsar => pulsar_device_spec(identity.product_id).map(|s| s.name),
+    }
+}
+
+pub fn known_mouse_connection(identity: &MouseIdentity) -> Option<ConnectionKind> {
+    match identity.backend {
+        MouseBackendKind::Razer => None,
+        MouseBackendKind::Pulsar => pulsar_device_spec(identity.product_id).map(|s| s.connection),
+    }
+}

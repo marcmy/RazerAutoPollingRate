@@ -76,7 +76,8 @@ pub fn list_usb_devices_native() -> Result<Vec<UsbDeviceSummary>, UsbEnumError> 
             if required_size < std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32 {
                 continue;
             }
-            let mut buffer = vec![0u8; required_size as usize];
+            let words = (required_size as usize).div_ceil(std::mem::size_of::<u32>());
+            let mut buffer = vec![0u32; words];
             let detail_ptr = buffer.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
             unsafe {
                 (*detail_ptr).cbSize =
@@ -98,9 +99,10 @@ pub fn list_usb_devices_native() -> Result<Vec<UsbDeviceSummary>, UsbEnumError> 
             }
 
             let path_offset = std::mem::offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
+            let byte_len = required_size as usize;
             let wide_slice = unsafe {
-                let ptr = buffer.as_ptr().add(path_offset) as *const u16;
-                let max_chars = (buffer.len() - path_offset) / 2;
+                let ptr = (buffer.as_ptr() as *const u8).add(path_offset) as *const u16;
+                let max_chars = byte_len.saturating_sub(path_offset) / 2;
                 let slice = std::slice::from_raw_parts(ptr, max_chars);
                 let nul = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
                 &slice[..nul]

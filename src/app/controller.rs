@@ -7,8 +7,9 @@ use jiff::Timestamp;
 use serde_json::{Map, Value};
 
 use crate::app::state::{
-    build_editor_config_entries, build_game_cards, EditorRule, RuntimeStatus, SettingsSavePayload,
-    SettingsSaveResult, SettingsSnapshot,
+    build_editor_config_entries, build_game_cards, DetectedDeviceIdentity, EditorRule,
+    PollingFailure, PollingFailureKind, RuntimeStatus, SettingsSavePayload, SettingsSaveResult,
+    SettingsSnapshot,
 };
 use crate::config::app_config::{
     read_app_config, write_app_config, AppConfig, AppSettings, DetectionMode,
@@ -26,7 +27,10 @@ use crate::games::libraries::{
     GameLibrary, RealLibraryFs,
 };
 use crate::hardware::activity::MouseActivityTracker;
-use crate::hardware::devices::{ConnectionKind, MouseIdentity, CRAZYLIGHT_WIRELESS_PID};
+use crate::hardware::devices::{
+    known_mouse_connection, known_mouse_display_name, ConnectionKind, MouseIdentity,
+    CRAZYLIGHT_WIRELESS_PID,
+};
 use crate::hardware::idle::{IdleCheckInput, MouseIdlePolicy};
 use crate::hardware::pulsar_backend::{CrazyLightDiscoveryCache, PulsarCrazyLightBackend};
 use crate::hardware::raw_input::{RawMouseEvent, RawMouseFilter};
@@ -945,7 +949,11 @@ impl BackendEngine {
                 if required_for_match {
                     let msg = running_error
                         .unwrap_or_else(|| "Running process lookup failed".to_string());
-                    self.handle_polling_error(&msg);
+                    self.handle_polling_error(&PollingFailure {
+                        kind: PollingFailureKind::Discovery,
+                        message: msg,
+                        detected: None,
+                    });
                     return;
                 }
             }
@@ -1130,7 +1138,11 @@ impl BackendEngine {
             self.runtime.current_rate = None;
             self.runtime.backend = None;
             self.runtime.device_name = None;
+            self.runtime.detected_vendor_id = None;
+            self.runtime.detected_product_id = None;
             self.runtime.connection = None;
+            self.runtime.error = None;
+            self.runtime.error_kind = None;
             self.runtime.turbo_supported = false;
             self.runtime.turbo_mode = None;
             let mut m = Map::new();
@@ -1210,7 +1222,11 @@ impl BackendEngine {
         let usb_devices = match list_usb_devices_native() {
             Ok(d) => d,
             Err(err) => {
-                self.handle_polling_error(&err.to_string());
+                self.handle_polling_error(&PollingFailure {
+                    kind: PollingFailureKind::Discovery,
+                    message: err.to_string(),
+                    detected: None,
+                });
                 return;
             }
         };
@@ -1219,14 +1235,23 @@ impl BackendEngine {
         static USB_PROVIDER: NusbRazerUsbProvider = NusbRazerUsbProvider;
         let cl_cache = Arc::clone(&self.crazylight_cache);
         let err_logger_clone = self.shared.error_logger.clone();
-        let mut diag_events: Vec<(String, Map<String, Value>)> = Vec::new();
+        type DiagEvent = (String, Map<String, Value>);
+        let mut diag_events: Vec<DiagEvent> = Vec::new();
+        let razer_diag_events: Arc<Mutex<Vec<DiagEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let razer_diag_sink = Arc::clone(&razer_diag_events);
 
         let backend_sel = select_preferred_mouse_backend(
             &usb_devices,
             Arc::clone(&self.activity_tracker),
             |pref_pid, pref_serial| {
+                let sink = Arc::clone(&razer_diag_sink);
                 let razer =
-                    RazerBackend::new(hid_platform, Some(&USB_PROVIDER), pref_pid, pref_serial);
+                    RazerBackend::new(hid_platform, Some(&USB_PROVIDER), pref_pid, pref_serial)
+                        .with_diagnostic_cb(move |event, details| {
+                            if let Ok(mut q) = sink.lock() {
+                                q.push((event.to_string(), details));
+                            }
+                        });
                 Ok(Box::new(razer))
             },
             |pref_pid, pref_serial, allow_writes| {
@@ -1252,7 +1277,11 @@ impl BackendEngine {
         let mut selection_res = match backend_sel {
             Ok(s) => s,
             Err(err) => {
-                self.handle_polling_error(&err.to_string());
+                self.handle_polling_error(&PollingFailure {
+                    kind: PollingFailureKind::Discovery,
+                    message: err.to_string(),
+                    detected: None,
+                });
                 return;
             }
         };
@@ -1355,6 +1384,28 @@ impl BackendEngine {
             return;
         }
 
+        let is_usb_present = selection_res.connection_token.is_some();
+        let selected_mouse = selection_res.selected_mouse.clone();
+        let backend_id = selection_res.backend.id().to_string();
+        let fallback_name = known_mouse_display_name(&selected_mouse)
+            .map(ToString::to_string)
+            .or_else(|| selection_res.backend.name().map(ToString::to_string));
+        let fallback_conn = selection_res
+            .backend
+            .connection()
+            .or_else(|| known_mouse_connection(&selected_mouse));
+
+        let build_detected = |name_opt: Option<String>| -> Option<DetectedDeviceIdentity> {
+            let name = name_opt.or_else(|| fallback_name.clone())?;
+            Some(DetectedDeviceIdentity {
+                backend: backend_id.clone(),
+                device_name: name,
+                connection: fallback_conn,
+                vendor_id: selected_mouse.vendor_id,
+                product_id: selected_mouse.product_id,
+            })
+        };
+
         if idle_decision.skip_verification {
             self.last_verified_wireless_crazylight = true;
             self.verified_wireless_state = Some(post_state_key);
@@ -1390,12 +1441,30 @@ impl BackendEngine {
                 self.sync_shared_wake_flags();
                 return;
             }
-            let battery_res = (|| -> Result<(), String> {
+            let battery_res = (|| -> Result<(), PollingFailure> {
                 selection_res
                     .backend
                     .discover()
-                    .map_err(|e| e.to_string())?;
-                selection_res.backend.open().map_err(|e| e.to_string())?;
+                    .map_err(|e| PollingFailure {
+                        kind: PollingFailureKind::Discovery,
+                        message: e.to_string(),
+                        detected: if is_usb_present {
+                            build_detected(None)
+                        } else {
+                            None
+                        },
+                    })?;
+                let discovered_name = selection_res
+                    .backend
+                    .device_info()
+                    .product_name
+                    .clone()
+                    .or_else(|| fallback_name.clone());
+                selection_res.backend.open().map_err(|e| PollingFailure {
+                    kind: PollingFailureKind::HidOpen,
+                    message: e.to_string(),
+                    detected: build_detected(discovered_name.clone()),
+                })?;
                 let before = (self.runtime.battery_percent, self.runtime.charging);
                 let tel = self.telemetry_reader.read_with_interval(
                     selection_res.backend.as_mut(),
@@ -1414,8 +1483,13 @@ impl BackendEngine {
             })();
             selection_res.backend.close();
             close_all_native_hid_output_handles();
-            if let Err(err) = battery_res {
-                self.handle_polling_error(&err);
+            if let Ok(mut pending) = razer_diag_events.lock() {
+                for (ev, det) in pending.drain(..) {
+                    self.record_diag(&ev, det, false, None);
+                }
+            }
+            if let Err(failure) = battery_res {
+                self.handle_polling_error(&failure);
             } else {
                 self.publish_runtime_to_ui();
                 self.sync_shared_wake_flags();
@@ -1431,12 +1505,34 @@ impl BackendEngine {
 
         self.verified_tray = None;
 
-        let check_res: Result<(), String> = (|| {
+        let check_res: Result<(), PollingFailure> = (|| {
             selection_res
                 .backend
                 .discover()
-                .map_err(|e| e.to_string())?;
-            selection_res.backend.open().map_err(|e| e.to_string())?;
+                .map_err(|e| PollingFailure {
+                    kind: PollingFailureKind::Discovery,
+                    message: e.to_string(),
+                    detected: if is_usb_present {
+                        build_detected(None)
+                    } else {
+                        None
+                    },
+                })?;
+            // Capture the discovered product identity before `open()` so a HID open
+            // failure preserves which mouse was detected even if presentation latches.
+            let discovered_name = selection_res
+                .backend
+                .device_info()
+                .product_name
+                .clone()
+                .or_else(|| fallback_name.clone());
+            let detected_identity = build_detected(discovered_name.clone());
+
+            selection_res.backend.open().map_err(|e| PollingFailure {
+                kind: PollingFailureKind::HidOpen,
+                message: e.to_string(),
+                detected: detected_identity.clone(),
+            })?;
 
             self.runtime.backend = Some(selection_res.backend.id().to_string());
             self.runtime.device_name = selection_res
@@ -1445,6 +1541,8 @@ impl BackendEngine {
                 .product_name
                 .clone()
                 .or_else(|| selection_res.backend.name().map(ToString::to_string));
+            self.runtime.detected_vendor_id = Some(selected_mouse.vendor_id);
+            self.runtime.detected_product_id = Some(selected_mouse.product_id);
 
             let new_conn = selection_res.backend.connection();
             if self.runtime.connection != new_conn {
@@ -1507,13 +1605,20 @@ impl BackendEngine {
                 if self.runtime.turbo_mode == Some(false) {
                     self.idle_policy.mark_verified(idle_decision.signature);
                 }
+                self.runtime.error = None;
+                self.runtime.error_kind = None;
                 return Ok(());
             }
 
-            let mut polling_rate = selection_res
-                .backend
-                .get_polling_rate()
-                .map_err(|e| e.to_string())?;
+            let mut polling_rate =
+                selection_res
+                    .backend
+                    .get_polling_rate()
+                    .map_err(|e| PollingFailure {
+                        kind: PollingFailureKind::HidTransaction,
+                        message: e.to_string(),
+                        detected: detected_identity.clone(),
+                    })?;
             let status_only = !selection_res.backend.can_write();
             let resolved = if status_only {
                 crate::config::rates::ResolvedPollingRate {
@@ -1528,9 +1633,13 @@ impl BackendEngine {
                 )
             };
             let Some(target_rate) = resolved.rate else {
-                return Err(resolved
-                    .warning
-                    .unwrap_or_else(|| format!("Invalid polling rate: {requested_target}")));
+                return Err(PollingFailure {
+                    kind: PollingFailureKind::HidTransaction,
+                    message: resolved
+                        .warning
+                        .unwrap_or_else(|| format!("Invalid polling rate: {requested_target}")),
+                    detected: detected_identity.clone(),
+                });
             };
             if let Some(ref warn_msg) = resolved.warning {
                 if self.last_rate_warning.as_deref() != Some(warn_msg.as_str()) {
@@ -1612,7 +1721,11 @@ impl BackendEngine {
                 polling_rate = selection_res
                     .backend
                     .set_polling_rate(target_rate)
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| PollingFailure {
+                        kind: PollingFailureKind::HidTransaction,
+                        message: e.to_string(),
+                        detected: detected_identity.clone(),
+                    })?;
                 self.runtime.current_rate = Some(polling_rate);
 
                 {
@@ -1702,6 +1815,7 @@ impl BackendEngine {
 
             self.last_polling_error = None;
             self.runtime.error = None;
+            self.runtime.error_kind = None;
             Ok(())
         })();
 
@@ -1709,16 +1823,21 @@ impl BackendEngine {
         if self.last_verified_wireless_crazylight {
             close_all_native_hid_output_handles();
         }
+        if let Ok(mut pending) = razer_diag_events.lock() {
+            for (ev, det) in pending.drain(..) {
+                self.record_diag(&ev, det, false, None);
+            }
+        }
 
-        if let Err(err_msg) = check_res {
-            self.handle_polling_error(&err_msg);
+        if let Err(failure) = check_res {
+            self.handle_polling_error(&failure);
         } else {
             self.publish_runtime_to_ui();
             self.sync_shared_wake_flags();
         }
     }
 
-    fn handle_polling_error(&mut self, error_message: &str) {
+    fn handle_polling_error(&mut self, failure: &PollingFailure) {
         self.last_check_settled = false;
         self.idle_policy.reset();
         self.verified_wireless_state = None;
@@ -1726,27 +1845,67 @@ impl BackendEngine {
         self.force_usb_refresh = true;
         self.verified_tray = None;
         self.last_tray_key.clear();
-        self.runtime.queries_paused = false;
-        self.runtime.error = Some(error_message.to_string());
-        self.runtime.device_name = None;
-        self.runtime.connection = None;
-        self.runtime.battery_percent = None;
-        self.runtime.charging = None;
-        self.runtime.battery_error = None;
-        self.runtime.turbo_supported = false;
-        self.runtime.turbo_mode = None;
+        self.runtime.apply_polling_failure(failure);
         self.telemetry_reader.reset();
 
-        if self.last_polling_error.as_deref() != Some(error_message) {
+        let dedup_key = format!(
+            "{}|{:?}|{}",
+            failure.kind.diag_stage(),
+            failure
+                .detected
+                .as_ref()
+                .map(|d| (d.vendor_id, d.product_id)),
+            failure.message
+        );
+        if self.last_polling_error.as_deref() != Some(dedup_key.as_str()) {
             let mut m = Map::new();
-            m.insert("error".into(), Value::String(error_message.to_string()));
-            self.record_diag("polling_check_error", m, false, None);
-            self.push_tray(
-                "loading.png",
-                &format!("Razer Auto Polling Rate error: {error_message}"),
+            m.insert(
+                "failureKind".into(),
+                Value::String(failure.kind.diag_category().to_string()),
             );
-            self.shared.error_logger.log(error_message, true);
-            self.last_polling_error = Some(error_message.to_string());
+            m.insert(
+                "stage".into(),
+                Value::String(failure.kind.diag_stage().to_string()),
+            );
+            m.insert("error".into(), Value::String(failure.message.clone()));
+            if let Some(dev) = &failure.detected {
+                m.insert("backend".into(), Value::String(dev.backend.clone()));
+                m.insert("deviceName".into(), Value::String(dev.device_name.clone()));
+                m.insert("vendorId".into(), Value::from(dev.vendor_id));
+                m.insert("productId".into(), Value::from(dev.product_id));
+                if let Some(conn) = dev.connection {
+                    m.insert(
+                        "connection".into(),
+                        Value::String(conn.as_str().to_string()),
+                    );
+                }
+            }
+            self.record_diag("polling_check_error", m, false, None);
+            let tray_tip = if let Some(dev) = &failure.detected {
+                format!(
+                    "{} ({}): {}",
+                    dev.device_name,
+                    failure.kind.ui_status_segment(),
+                    failure.message
+                )
+            } else {
+                format!("Mouse discovery failed: {}", failure.message)
+            };
+            self.push_tray("loading.png", &tray_tip);
+            let log_msg = if let Some(dev) = &failure.detected {
+                format!(
+                    "[{}] {} ({:04X}:{:04X}): {}",
+                    failure.kind.diag_stage(),
+                    dev.device_name,
+                    dev.vendor_id,
+                    dev.product_id,
+                    failure.message
+                )
+            } else {
+                format!("[{}] {}", failure.kind.diag_stage(), failure.message)
+            };
+            self.shared.error_logger.log(&log_msg, true);
+            self.last_polling_error = Some(dedup_key);
         }
         self.publish_runtime_to_ui();
         self.sync_shared_wake_flags();

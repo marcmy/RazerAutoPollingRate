@@ -20,6 +20,70 @@ use crate::hardware::devices::ConnectionKind;
 use crate::hardware::presentation::MouseStatusNormalizer;
 use crate::process::matching::SelectionSource;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PollingFailureKind {
+    Discovery,
+    HidOpen,
+    HidTransaction,
+}
+
+impl PollingFailureKind {
+    pub fn diag_category(&self) -> &'static str {
+        match self {
+            Self::Discovery => "discovery",
+            Self::HidOpen | Self::HidTransaction => "hid_transaction",
+        }
+    }
+
+    pub fn diag_stage(&self) -> &'static str {
+        match self {
+            Self::Discovery => "discovery",
+            Self::HidOpen => "hid_open",
+            Self::HidTransaction => "hid_transaction",
+        }
+    }
+
+    pub fn ui_status_segment(&self) -> &'static str {
+        match self {
+            Self::Discovery => "HID interface not found",
+            Self::HidOpen => "HID open failed",
+            Self::HidTransaction => "HID transaction failed",
+        }
+    }
+
+    pub fn ui_badge_label(&self) -> &'static str {
+        match self {
+            Self::Discovery => "DISCOVERY FAILED",
+            Self::HidOpen => "HID ACCESS FAILED",
+            Self::HidTransaction => "HID TRANSACTION FAILED",
+        }
+    }
+
+    pub fn ui_detail_prefix(&self) -> &'static str {
+        match self {
+            Self::Discovery => "Discovery failure",
+            Self::HidOpen => "HID open failure",
+            Self::HidTransaction => "HID transaction failure",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedDeviceIdentity {
+    pub backend: String,
+    pub device_name: String,
+    pub connection: Option<ConnectionKind>,
+    pub vendor_id: u16,
+    pub product_id: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PollingFailure {
+    pub kind: PollingFailureKind,
+    pub message: String,
+    pub detected: Option<DetectedDeviceIdentity>,
+}
+
 #[derive(Debug, Clone)]
 pub struct RuntimeStatus {
     pub enabled: bool,
@@ -38,6 +102,8 @@ pub struct RuntimeStatus {
     pub provider: Option<String>,
     pub backend: Option<String>,
     pub device_name: Option<String>,
+    pub detected_vendor_id: Option<u16>,
+    pub detected_product_id: Option<u16>,
     pub connection: Option<ConnectionKind>,
     pub battery_percent: Option<u8>,
     pub charging: Option<bool>,
@@ -48,6 +114,7 @@ pub struct RuntimeStatus {
     pub turbo_error: Option<String>,
     pub turbo_mode_ambiguous: bool,
     pub error: Option<String>,
+    pub error_kind: Option<PollingFailureKind>,
 }
 
 impl Default for RuntimeStatus {
@@ -69,6 +136,8 @@ impl Default for RuntimeStatus {
             provider: None,
             backend: None,
             device_name: None,
+            detected_vendor_id: None,
+            detected_product_id: None,
             connection: None,
             battery_percent: None,
             charging: None,
@@ -79,11 +148,39 @@ impl Default for RuntimeStatus {
             turbo_error: None,
             turbo_mode_ambiguous: false,
             error: None,
+            error_kind: None,
         }
     }
 }
 
 impl RuntimeStatus {
+    pub fn apply_polling_failure(&mut self, failure: &PollingFailure) {
+        self.queries_paused = false;
+        self.current_rate = None;
+        self.battery_percent = None;
+        self.charging = None;
+        self.battery_error = None;
+        self.turbo_supported = false;
+        self.turbo_mode = None;
+        self.turbo_error = None;
+        self.error = Some(failure.message.clone());
+        self.error_kind = Some(failure.kind);
+
+        if let Some(dev) = &failure.detected {
+            self.backend = Some(dev.backend.clone());
+            self.device_name = Some(dev.device_name.clone());
+            self.connection = dev.connection;
+            self.detected_vendor_id = Some(dev.vendor_id);
+            self.detected_product_id = Some(dev.product_id);
+        } else {
+            self.backend = None;
+            self.device_name = None;
+            self.connection = None;
+            self.detected_vendor_id = None;
+            self.detected_product_id = None;
+        }
+    }
+
     pub fn raw_mouse_status_text(&self) -> String {
         let Some(dev_name) = self.device_name.as_deref().filter(|s| !s.trim().is_empty()) else {
             return if !self.enabled {
@@ -116,6 +213,14 @@ impl RuntimeStatus {
         if self.backend.as_deref() == Some("pulsar-x2-crazylight") && self.turbo_error.is_some() {
             parts.push("Turbo unavailable".to_string());
         }
+        if self.error.is_some() {
+            parts.push(
+                self.error_kind
+                    .map(|k| k.ui_status_segment())
+                    .unwrap_or("Communication error")
+                    .to_string(),
+            );
+        }
         parts.join(" · ")
     }
 
@@ -138,7 +243,15 @@ impl RuntimeStatus {
             parts.push("Turbo off: matching game copies have different Turbo settings".to_string());
         }
         if let Some(err) = self.error.as_deref().filter(|s| !s.is_empty()) {
-            parts.push(err.to_string());
+            let prefix = self
+                .error_kind
+                .map(|k| k.ui_detail_prefix())
+                .unwrap_or("Error");
+            if let (Some(vid), Some(pid)) = (self.detected_vendor_id, self.detected_product_id) {
+                parts.push(format!("{prefix} ({vid:04X}:{pid:04X}): {err}"));
+            } else {
+                parts.push(format!("{prefix}: {err}"));
+            }
         }
         if let Some(err) = self.battery_error.as_deref().filter(|s| !s.is_empty()) {
             parts.push(err.to_string());

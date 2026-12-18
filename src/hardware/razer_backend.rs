@@ -1,5 +1,5 @@
 use nusb::MaybeFuture;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -205,10 +205,16 @@ struct SelectedHidCandidate {
     product_name: Option<String>,
 }
 
+struct HidCandidateScan {
+    candidates: Vec<SelectedHidCandidate>,
+    caps_warnings: Vec<(String, String)>,
+}
+
 enum ActiveRazerTransport {
     None,
     Hid {
-        candidate: SelectedHidCandidate,
+        candidates: Vec<SelectedHidCandidate>,
+        active_index: usize,
         handle: Option<Box<dyn HidFeatureHandle>>,
     },
     WinUsb {
@@ -294,13 +300,20 @@ impl<'a> RazerBackend<'a> {
         }
     }
 
-    fn find_hid_device(&self) -> Result<Option<SelectedHidCandidate>, BackendError> {
+    fn find_hid_candidates(&self) -> Result<HidCandidateScan, BackendError> {
         let devices = self
             .hid
             .enumerate(RAZER_VENDOR_ID, 0)
             .map_err(|e| BackendError::Transport(e.to_string()))?;
 
+        let pids_with_explicit_iface: HashSet<u16> = devices
+            .iter()
+            .filter(|d| d.interface_number().is_some())
+            .map(|d| d.product_id)
+            .collect();
+
         let mut candidates: Vec<(SelectedHidCandidate, bool)> = Vec::new();
+        let mut caps_warnings: Vec<(String, String)> = Vec::new();
         for dev in devices {
             if dev.path.is_empty() {
                 continue;
@@ -308,11 +321,20 @@ impl<'a> RazerBackend<'a> {
             let Some(spec) = razer_device_spec(dev.product_id) else {
                 continue;
             };
-            if dev.interface_number() != Some(spec.interface_index) {
+            let iface = dev.interface_number();
+            let iface_matches = iface == Some(spec.interface_index)
+                || (spec.interface_index == 0
+                    && iface.is_none()
+                    && !pids_with_explicit_iface.contains(&dev.product_id));
+            if !iface_matches {
                 continue;
             }
-            let Ok(caps) = self.inspect_caps_cached(&dev.path) else {
-                continue;
+            let caps = match self.inspect_caps_cached(&dev.path) {
+                Ok(c) => c,
+                Err(err) => {
+                    caps_warnings.push((dev.path.clone(), err.to_string()));
+                    continue;
+                }
             };
             if caps.feature_report_byte_length < RAZER_MIN_FEATURE_LEN {
                 continue;
@@ -331,7 +353,10 @@ impl<'a> RazerBackend<'a> {
         }
 
         if candidates.is_empty() {
-            return Ok(None);
+            return Ok(HidCandidateScan {
+                candidates: Vec::new(),
+                caps_warnings,
+            });
         }
 
         // Prefer vendor-defined collections (`usagePage >= 0xFF00`) first.
@@ -353,20 +378,44 @@ impl<'a> RazerBackend<'a> {
             candidates.into_iter().map(|(c, _)| c).collect()
         };
 
-        if let Some(pref_serial) = self
+        let chosen = if let Some(pref_serial) = self
             .preferred_serial_number
             .as_deref()
             .filter(|s| !s.is_empty())
         {
-            if let Some(exact) = filtered
+            let exact: Vec<_> = filtered
                 .iter()
-                .find(|c| c.serial_number.as_deref() == Some(pref_serial))
-            {
-                return Ok(Some(exact.clone()));
+                .filter(|c| c.serial_number.as_deref() == Some(pref_serial))
+                .cloned()
+                .collect();
+            if !exact.is_empty() {
+                exact
+            } else {
+                filtered
             }
-        }
+        } else {
+            filtered
+        };
 
-        Ok(filtered.into_iter().next())
+        // Keep all matching collections for the selected (product_id, serial_number)
+        // in priority order so `open()` can fall back across collections on the same interface.
+        let Some(primary) = chosen.first().cloned() else {
+            return Ok(HidCandidateScan {
+                candidates: Vec::new(),
+                caps_warnings,
+            });
+        };
+        let same_device: Vec<SelectedHidCandidate> = chosen
+            .into_iter()
+            .filter(|c| {
+                c.spec.product_id == primary.spec.product_id
+                    && c.serial_number == primary.serial_number
+            })
+            .collect();
+        Ok(HidCandidateScan {
+            candidates: same_device,
+            caps_warnings,
+        })
     }
 
     fn find_winusb_device(
@@ -419,7 +468,14 @@ impl<'a> RazerBackend<'a> {
 
     fn send_report(&mut self, report: &[u8; RAZER_REPORT_LENGTH]) -> Result<(), BackendError> {
         match &mut self.transport {
-            ActiveRazerTransport::Hid { candidate, handle } => {
+            ActiveRazerTransport::Hid {
+                candidates,
+                active_index,
+                handle,
+            } => {
+                let candidate = candidates.get(*active_index).ok_or_else(|| {
+                    BackendError::Transport("Razer HID candidate unavailable".to_string())
+                })?;
                 let h = handle.as_mut().ok_or_else(|| {
                     BackendError::Transport("Razer HID handle is not open".to_string())
                 })?;
@@ -455,7 +511,14 @@ impl<'a> RazerBackend<'a> {
 
     fn recv_report(&mut self) -> Result<[u8; RAZER_REPORT_LENGTH], BackendError> {
         match &mut self.transport {
-            ActiveRazerTransport::Hid { candidate, handle } => {
+            ActiveRazerTransport::Hid {
+                candidates,
+                active_index,
+                handle,
+            } => {
+                let candidate = candidates.get(*active_index).ok_or_else(|| {
+                    BackendError::Transport("Razer HID candidate unavailable".to_string())
+                })?;
                 let h = handle.as_mut().ok_or_else(|| {
                     BackendError::Transport("Razer HID handle is not open".to_string())
                 })?;
@@ -562,13 +625,25 @@ impl MouseBackend for RazerBackend<'_> {
     }
 
     fn discover(&mut self) -> Result<(), BackendError> {
-        let hid_candidate = self.find_hid_device()?;
+        let HidCandidateScan {
+            candidates: hid_candidates,
+            caps_warnings,
+        } = self.find_hid_candidates()?;
+        if let Some(cb) = &mut self.on_diagnostic {
+            for (path, err_msg) in caps_warnings {
+                let mut map = serde_json::Map::new();
+                map.insert("path".to_string(), serde_json::Value::String(path));
+                map.insert("error".to_string(), serde_json::Value::String(err_msg));
+                cb("razer_hid_caps_unavailable", map);
+            }
+        }
         let pref_serial = self
             .preferred_serial_number
             .as_deref()
             .filter(|s| !s.is_empty());
 
-        let needs_usb_check = match (&hid_candidate, pref_serial) {
+        let primary_hid = hid_candidates.first();
+        let needs_usb_check = match (primary_hid, pref_serial) {
             (None, _) => true,
             (Some(hid), Some(serial)) => hid.serial_number.as_deref() != Some(serial),
             (Some(_), None) => false,
@@ -579,7 +654,7 @@ impl MouseBackend for RazerBackend<'_> {
                 let exact_serial_match = pref_serial
                     .map(|s| usb_cand.serial_number.as_deref() == Some(s))
                     .unwrap_or(true);
-                if hid_candidate.is_none() || exact_serial_match {
+                if primary_hid.is_none() || exact_serial_match {
                     self.current_model = Some(spec);
                     self.device_info = DeviceRuntimeInfo {
                         vendor_id: usb_cand.vendor_id,
@@ -593,6 +668,30 @@ impl MouseBackend for RazerBackend<'_> {
                         ),
                         path: None,
                     };
+                    if let Some(cb) = &mut self.on_diagnostic {
+                        let mut map = serde_json::Map::new();
+                        map.insert("transport".to_string(), serde_json::Value::from("winusb"));
+                        map.insert(
+                            "vendorId".to_string(),
+                            serde_json::Value::from(usb_cand.vendor_id),
+                        );
+                        map.insert(
+                            "productId".to_string(),
+                            serde_json::Value::from(usb_cand.product_id),
+                        );
+                        map.insert(
+                            "interfaceNumber".to_string(),
+                            serde_json::Value::from(spec.interface_index),
+                        );
+                        if let Some(serial) = &usb_cand.serial_number {
+                            map.insert(
+                                "serialNumber".to_string(),
+                                serde_json::Value::String(serial.clone()),
+                            );
+                        }
+                        map.insert("candidateCount".to_string(), serde_json::Value::from(1));
+                        cb("razer_device_selected", map);
+                    }
                     self.transport = ActiveRazerTransport::WinUsb {
                         candidate: usb_cand,
                         spec,
@@ -603,7 +702,8 @@ impl MouseBackend for RazerBackend<'_> {
             }
         }
 
-        if let Some(hid) = hid_candidate {
+        if let Some(hid) = hid_candidates.first().cloned() {
+            let candidate_count = hid_candidates.len();
             self.current_model = Some(hid.spec);
             self.device_info = DeviceRuntimeInfo {
                 vendor_id: RAZER_VENDOR_ID,
@@ -616,8 +716,45 @@ impl MouseBackend for RazerBackend<'_> {
                 ),
                 path: Some(hid.path.clone()),
             };
+            if let Some(cb) = &mut self.on_diagnostic {
+                let mut map = serde_json::Map::new();
+                map.insert("transport".to_string(), serde_json::Value::from("hid"));
+                map.insert(
+                    "vendorId".to_string(),
+                    serde_json::Value::from(RAZER_VENDOR_ID),
+                );
+                map.insert(
+                    "productId".to_string(),
+                    serde_json::Value::from(hid.spec.product_id),
+                );
+                map.insert(
+                    "interfaceNumber".to_string(),
+                    serde_json::Value::from(hid.spec.interface_index),
+                );
+                if let Some(serial) = &hid.serial_number {
+                    map.insert(
+                        "serialNumber".to_string(),
+                        serde_json::Value::String(serial.clone()),
+                    );
+                }
+                map.insert(
+                    "usagePage".to_string(),
+                    serde_json::Value::from(hid.caps.usage_page),
+                );
+                map.insert("usage".to_string(), serde_json::Value::from(hid.caps.usage));
+                map.insert(
+                    "featureReportLength".to_string(),
+                    serde_json::Value::from(hid.caps.feature_report_byte_length),
+                );
+                map.insert(
+                    "candidateCount".to_string(),
+                    serde_json::Value::from(candidate_count),
+                );
+                cb("razer_device_selected", map);
+            }
             self.transport = ActiveRazerTransport::Hid {
-                candidate: hid,
+                candidates: hid_candidates,
+                active_index: 0,
                 handle: None,
             };
             return Ok(());
@@ -629,20 +766,40 @@ impl MouseBackend for RazerBackend<'_> {
     }
 
     fn open(&mut self) -> Result<(), BackendError> {
-        match &mut self.transport {
-            ActiveRazerTransport::Hid { candidate, handle } => {
+        let mut evicted_paths: Vec<String> = Vec::new();
+        let mut selected_path: Option<String> = None;
+        let res = match &mut self.transport {
+            ActiveRazerTransport::Hid {
+                candidates,
+                active_index,
+                handle,
+            } => {
                 if handle.is_some() {
-                    return Ok(());
-                }
-                match self.hid.open_feature(&candidate.path) {
-                    Ok(h) => {
-                        *handle = Some(h);
-                        Ok(())
+                    Ok(())
+                } else {
+                    let mut last_err = None;
+                    let mut opened = false;
+                    for (idx, candidate) in candidates.iter().enumerate() {
+                        match self.hid.open_feature(&candidate.path) {
+                            Ok(h) => {
+                                *active_index = idx;
+                                *handle = Some(h);
+                                selected_path = Some(candidate.path.clone());
+                                opened = true;
+                                break;
+                            }
+                            Err(e) => {
+                                evicted_paths.push(candidate.path.clone());
+                                last_err = Some(e.to_string());
+                            }
+                        }
                     }
-                    Err(e) => {
-                        let path = candidate.path.clone();
-                        self.evict_caps_cache(&path);
-                        Err(BackendError::Transport(e.to_string()))
+                    if opened {
+                        Ok(())
+                    } else {
+                        Err(BackendError::Transport(last_err.unwrap_or_else(|| {
+                            "No Razer HID feature collection available to open".to_string()
+                        })))
                     }
                 }
             }
@@ -652,20 +809,29 @@ impl MouseBackend for RazerBackend<'_> {
                 handle,
             } => {
                 if handle.is_some() {
-                    return Ok(());
+                    Ok(())
+                } else {
+                    let usb = self.usb.ok_or_else(|| {
+                        BackendError::Transport("WinUSB provider unavailable".to_string())
+                    })?;
+                    let mut h = usb.open_candidate(candidate)?;
+                    h.open_and_claim(spec.interface_index)?;
+                    *handle = Some(h);
+                    Ok(())
                 }
-                let usb = self.usb.ok_or_else(|| {
-                    BackendError::Transport("WinUSB provider unavailable".to_string())
-                })?;
-                let mut h = usb.open_candidate(candidate)?;
-                h.open_and_claim(spec.interface_index)?;
-                *handle = Some(h);
-                Ok(())
             }
             ActiveRazerTransport::None => Err(BackendError::NotFound(
                 "Razer device not discovered".to_string(),
             )),
+        };
+
+        for path in evicted_paths {
+            self.evict_caps_cache(&path);
         }
+        if let Some(path) = selected_path {
+            self.device_info.path = Some(path);
+        }
+        res
     }
 
     fn close(&mut self) {
