@@ -73,15 +73,14 @@ impl RazerUsbHandle for NusbRazerHandle {
             .open()
             .wait()
             .map_err(|e| BackendError::Transport(format!("nusb open failed: {e}")))?;
-        let iface = dev
-            .claim_interface(interface_index)
-            .wait()
-            .or_else(|_| dev.claim_interface(0).wait())
-            .map_err(|e| {
-                BackendError::Transport(format!(
-                    "nusb claim_interface({interface_index}) failed: {e}"
-                ))
-            })?;
+        // No fallback to interface 0: WinUSB rejects `Recipient::Interface` transfers whose
+        // `wIndex` differs from the claimed interface, so a fallback claim could never carry
+        // the protocol traffic and would only hide the real claim error (Electron threw here too).
+        let iface = dev.claim_interface(interface_index).wait().map_err(|e| {
+            BackendError::Transport(format!(
+                "nusb claim_interface({interface_index}) failed: {e}"
+            ))
+        })?;
         self.device = Some(dev);
         self.interface = Some(iface);
         Ok(())
@@ -656,7 +655,24 @@ impl MouseBackend for RazerBackend<'_> {
         };
 
         if needs_usb_check {
-            if let Ok(Some((usb_cand, spec))) = self.find_winusb_device() {
+            let winusb = match self.find_winusb_device() {
+                Ok(found) => found,
+                // Without an HID candidate the enumeration error is the real discovery
+                // failure; never relabel it as "no supported device" (Electron rethrew it).
+                Err(err) if primary_hid.is_none() => return Err(err),
+                Err(err) => {
+                    if let Some(cb) = &mut self.on_diagnostic {
+                        let mut map = serde_json::Map::new();
+                        map.insert(
+                            "error".to_string(),
+                            serde_json::Value::String(err.to_string()),
+                        );
+                        cb("razer_winusb_enumeration_failed", map);
+                    }
+                    None
+                }
+            };
+            if let Some((usb_cand, spec)) = winusb {
                 let exact_serial_match = pref_serial
                     .map(|s| usb_cand.serial_number.as_deref() == Some(s))
                     .unwrap_or(true);

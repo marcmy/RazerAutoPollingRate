@@ -1597,3 +1597,84 @@ fn preferred_razer_product_id_never_hijacks_other_razer_hid_and_allows_winusb_fa
     let mut missing = RazerBackend::new(&hid, Some(&usb), Some(0x00BF), None).with_delay_ms(0);
     assert!(matches!(missing.discover(), Err(BackendError::NotFound(_))));
 }
+
+struct FailingUsbProvider;
+
+impl RazerUsbProvider for FailingUsbProvider {
+    fn discover_candidates(&self) -> Result<Vec<WinUsbDeviceCandidate>, BackendError> {
+        Err(BackendError::Transport(
+            "nusb list_devices failed: device enumeration aborted".to_string(),
+        ))
+    }
+
+    fn open_candidate(
+        &self,
+        _candidate: &WinUsbDeviceCandidate,
+    ) -> Result<Box<dyn RazerUsbHandle>, BackendError> {
+        unreachable!("open_candidate must not run after a failed enumeration")
+    }
+}
+
+#[test]
+fn razer_winusb_enumeration_error_surfaces_without_hid_and_keeps_hid_when_present() {
+    // 1. No HID candidate: the WinUSB enumeration error is the discovery failure and must not be
+    //    relabeled as "No supported Razer HyperPolling device found" (Electron rethrew it).
+    let empty_hid = MockHidPlatform::new(Arc::new(Mutex::new(MockHidState::new())));
+    let mut no_hid = RazerBackend::new(&empty_hid, Some(&FailingUsbProvider), Some(0x00C1), None)
+        .with_delay_ms(0);
+    match no_hid.discover() {
+        Err(BackendError::Transport(msg)) => {
+            assert!(msg.contains("nusb list_devices failed"), "{msg}");
+        }
+        other => panic!("expected the WinUSB enumeration error, got {other:?}"),
+    }
+
+    // 2. HID candidate present but the preferred serial forces a WinUSB lookup: an enumeration
+    //    error keeps the working HID path and is reported as a diagnostic instead of failing.
+    let hid_state = Arc::new(Mutex::new(MockHidState::new()));
+    let path = r"\\?\hid#vid_1532&pid_00c1&mi_00#7&1&0&0000#{4d1e55b2}";
+    {
+        let mut s = hid_state.lock().unwrap();
+        s.devices.push(HidDeviceInfo {
+            vendor_id: RAZER_VENDOR_ID,
+            product_id: 0x00C1,
+            path: path.into(),
+            interface: Some(0),
+            usage_page: 0xFF00,
+            usage: 0x0001,
+            serial_number: Some("OTHER".into()),
+            product_name: Some("Razer Viper V3 Pro".into()),
+        });
+        s.caps.insert(
+            path.into(),
+            HidCaps {
+                usage_page: 0xFF00,
+                usage: 0x0001,
+                feature_report_byte_length: 91,
+                ..Default::default()
+            },
+        );
+        s.feature_replies.push_back(razer_hid_reply(0x02));
+    }
+    let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&events);
+    let hid = MockHidPlatform::new(Arc::clone(&hid_state));
+    let mut backend = RazerBackend::new(
+        &hid,
+        Some(&FailingUsbProvider),
+        Some(0x00C1),
+        Some("WANTED".into()),
+    )
+    .with_delay_ms(0)
+    .with_diagnostic_cb(move |event, _| sink.lock().unwrap().push(event.to_string()));
+    backend.discover().unwrap();
+    assert_eq!(backend.device_info().path.as_deref(), Some(path));
+    backend.open().unwrap();
+    assert_eq!(backend.get_polling_rate().unwrap(), 4000);
+    backend.close();
+    let events = events.lock().unwrap();
+    assert!(events
+        .iter()
+        .any(|e| e == "razer_winusb_enumeration_failed"));
+    assert!(events.iter().any(|e| e == "razer_device_selected"));
+}
