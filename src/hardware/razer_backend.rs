@@ -364,21 +364,23 @@ impl<'a> RazerBackend<'a> {
 
         let filtered: Vec<SelectedHidCandidate> = if let Some(pref_pid) = self.preferred_product_id
         {
-            let matching: Vec<_> = candidates
-                .iter()
+            candidates
+                .into_iter()
                 .filter(|(c, _)| c.spec.product_id == pref_pid)
-                .map(|(c, _)| c.clone())
-                .collect();
-            if matching.is_empty() {
-                candidates.into_iter().map(|(c, _)| c).collect()
-            } else {
-                matching
-            }
+                .map(|(c, _)| c)
+                .collect()
         } else {
             candidates.into_iter().map(|(c, _)| c).collect()
         };
 
-        let chosen = if let Some(pref_serial) = self
+        if filtered.is_empty() {
+            return Ok(HidCandidateScan {
+                candidates: Vec::new(),
+                caps_warnings,
+            });
+        }
+
+        let (chosen, exact_serial_matched) = if let Some(pref_serial) = self
             .preferred_serial_number
             .as_deref()
             .filter(|s| !s.is_empty())
@@ -389,12 +391,12 @@ impl<'a> RazerBackend<'a> {
                 .cloned()
                 .collect();
             if !exact.is_empty() {
-                exact
+                (exact, true)
             } else {
-                filtered
+                (filtered, false)
             }
         } else {
-            filtered
+            (filtered, false)
         };
 
         // Keep all matching collections for the selected (product_id, serial_number)
@@ -408,8 +410,16 @@ impl<'a> RazerBackend<'a> {
         let same_device: Vec<SelectedHidCandidate> = chosen
             .into_iter()
             .filter(|c| {
-                c.spec.product_id == primary.spec.product_id
-                    && c.serial_number == primary.serial_number
+                if c.spec.product_id != primary.spec.product_id {
+                    return false;
+                }
+                if exact_serial_matched {
+                    c.serial_number == primary.serial_number
+                } else {
+                    c.serial_number == primary.serial_number
+                        || c.serial_number.is_none()
+                        || primary.serial_number.is_none()
+                }
             })
             .collect();
         Ok(HidCandidateScan {
@@ -429,19 +439,15 @@ impl<'a> RazerBackend<'a> {
             return Ok(None);
         }
         let filtered: Vec<_> = if let Some(pref_pid) = self.preferred_product_id {
-            let matching: Vec<_> = all
-                .iter()
+            all.into_iter()
                 .filter(|c| c.product_id == pref_pid)
-                .cloned()
-                .collect();
-            if matching.is_empty() {
-                all
-            } else {
-                matching
-            }
+                .collect()
         } else {
             all
         };
+        if filtered.is_empty() {
+            return Ok(None);
+        }
 
         let chosen = if let Some(pref_serial) = self
             .preferred_serial_number
