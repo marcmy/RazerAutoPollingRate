@@ -4,6 +4,7 @@
 //! deliberately do not derive `Serialize`.
 
 pub mod layout;
+pub mod logitech;
 pub mod pulsar;
 pub mod razer;
 pub mod wire;
