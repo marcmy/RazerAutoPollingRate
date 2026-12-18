@@ -4,7 +4,7 @@
 //! a fixed allowlist of known read commands before any handle is opened. Anything else is refused.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -30,7 +30,6 @@ const READ_SLICE: Duration = Duration::from_millis(10);
 const HIDPP_LONG: u8 = 0x11;
 const HIDPP_SHORT: u8 = 0x10;
 const HIDPP_LONG_LEN: usize = 20;
-const HIDPP_SOFTWARE_ID: u8 = 0x0B;
 const HIDPP_TIMEOUT: Duration = Duration::from_millis(500);
 const HIDPP_ROOT: u16 = 0x0000;
 const HIDPP_GET_FEATURE: u8 = 0;
@@ -160,15 +159,6 @@ fn io_error(error: HidError, wrap: fn(String) -> ScanIoError) -> ScanIoError {
     }
 }
 
-/// Sends whose replies may still arrive.
-#[derive(Default)]
-struct Pending {
-    /// From earlier exchanges.
-    earlier: usize,
-    /// From the current one.
-    sent: usize,
-}
-
 struct Listener {
     input: Box<dyn HidInputHandle>,
     buf: Vec<u8>,
@@ -179,13 +169,12 @@ pub struct GuardedIo<'a> {
     hid: &'a dyn HidPlatform,
     target: &'a ScanTarget,
     cancel: CancelFlag,
+    /// Software ID of the last HID++ request.
+    last_software_id: u8,
     /// HID++ feature indexes this mouse reported, by (path, device index, feature ID).
     learned: HashMap<(String, u8, u16), u8>,
-    /// HID++ sends not answered yet, by (path, the three bytes a reply echoes).
-    unanswered: HashMap<(String, [u8; 3]), usize>,
-    /// HID++ devices, by (path, device index), that can no longer be asked anything. A reply to
-    /// a feature lookup does not name the feature, so once a lookup has gone unanswered, its late
-    /// reply could be taken for the next one's and teach a wrong index.
+    /// HID++ devices, by (path, device index), that can no longer be asked anything, because a
+    /// feature lookup went unanswered or two lookups contradicted each other.
     untrusted: HashSet<(String, u8)>,
 }
 
@@ -195,8 +184,8 @@ impl<'a> GuardedIo<'a> {
             hid,
             target,
             cancel,
+            last_software_id: 0,
             learned: HashMap::new(),
-            unanswered: HashMap::new(),
             untrusted: HashSet::new(),
         }
     }
@@ -253,22 +242,16 @@ impl<'a> GuardedIo<'a> {
             return Err(ScanIoError::NotAllowed);
         }
         self.check_command(col, ReportKind::Output, request)?;
-        self.exchange(
-            col,
-            request,
-            timeout,
-            &|_| true,
-            &mut Pending::default(),
-            accept,
-        )
+        self.exchange(col, request, timeout, &|_| true, &mut 0, accept)
     }
 
     /// Calls one allowed function of a Logitech HID++ 2.0 feature. The feature's index must have
     /// been learned first, by asking the root feature (ID 0, function 0) for it.
     ///
-    /// If such a lookup is sent but gets no answer, or contradicts an earlier one, every later
-    /// request to the same collection and device index is `NotAllowed`. An error reply is an
-    /// answer.
+    /// A reply to a lookup does not name the feature, so one late or foreign reply could teach a
+    /// wrong index and turn a read into a setter. A nonzero index is therefore asked for twice.
+    /// If a lookup is sent but gets no answer, or contradicts another one, every later request to
+    /// the same collection and device index is `NotAllowed`. An error reply is an answer.
     pub fn hidpp_request(
         &mut self,
         col: &ScanCollection,
@@ -288,9 +271,11 @@ impl<'a> GuardedIo<'a> {
         {
             return Err(ScanIoError::NotAllowed);
         }
-        let device = (col.path.clone(), device_index);
-        if self.untrusted.contains(&device) {
+        if self.untrusted.contains(&(col.path.clone(), device_index)) {
             return Err(ScanIoError::NotAllowed);
+        }
+        if (feature_id, function) == (HIDPP_ROOT, HIDPP_GET_FEATURE) {
+            return self.hidpp_lookup(col, device_index, params);
         }
         let feature_index = if feature_id == HIDPP_ROOT {
             0
@@ -300,77 +285,105 @@ impl<'a> GuardedIo<'a> {
                 .get(&(col.path.clone(), device_index, feature_id))
                 .ok_or(ScanIoError::NotAllowed)?
         };
+        self.hidpp_exchange(col, device_index, feature_index, function, params)
+    }
 
+    /// Asks the root feature where a feature is, and learns the index if a second lookup agrees.
+    /// Index 0 means the mouse does not have it. Indexes from 0x80 up are not plausible, and older
+    /// receivers read that byte as a register command. Neither is learned.
+    fn hidpp_lookup(
+        &mut self,
+        col: &ScanCollection,
+        device_index: u8,
+        params: [u8; 3],
+    ) -> Result<[u8; 16], ScanIoError> {
+        let feature_id = u16::from_be_bytes([params[0], params[1]]);
+        let payload = self.hidpp_exchange(col, device_index, 0, HIDPP_GET_FEATURE, params)?;
+        let index = payload[0];
+        let learnable = (1..0x80).contains(&index);
+        let confirmed = !learnable
+            || self.hidpp_exchange(col, device_index, 0, HIDPP_GET_FEATURE, params)?[0] == index;
+
+        // A feature keeps its index, and no two features share one.
+        let contradicted = self
+            .learned
+            .iter()
+            .any(|((path, device, feature), &known)| {
+                *path == col.path
+                    && *device == device_index
+                    && (*feature == feature_id) != (known == index)
+            });
+        if !confirmed || contradicted {
+            self.end_hidpp(col, device_index);
+            return Err(ScanIoError::Transport(
+                "HID++ feature lookups contradict each other".to_string(),
+            ));
+        }
+        if learnable {
+            self.learned
+                .insert((col.path.clone(), device_index, feature_id), index);
+        }
+        Ok(payload)
+    }
+
+    /// Sends one HID++ request that has already been checked, under a software ID of its own.
+    fn hidpp_exchange(
+        &mut self,
+        col: &ScanCollection,
+        device_index: u8,
+        feature_index: u8,
+        function: u8,
+        params: [u8; 3],
+    ) -> Result<[u8; 16], ScanIoError> {
         let mut request = [0u8; HIDPP_LONG_LEN];
         request[0] = HIDPP_LONG;
         request[1] = device_index;
         request[2] = feature_index;
-        request[3] = (function << 4) | HIDPP_SOFTWARE_ID;
+        request[3] = (function << 4) | self.next_software_id();
         request[4..7].copy_from_slice(&params);
 
-        let key = (col.path.clone(), [request[1], request[2], request[3]]);
-        let mut pending = Pending {
-            earlier: self.unanswered.remove(&key).unwrap_or(0),
-            sent: 0,
-        };
         // Another interface of the same mouse can speak HID++ too, and its replies look the same.
         // Errors can come from the asked interface's short-report collection.
         let listen_on = |c: &ScanCollection| c.interface == col.interface;
+        let mut sent = 0;
         let result = self.exchange(
             col,
             &request,
             HIDPP_TIMEOUT,
             &listen_on,
-            &mut pending,
+            &mut sent,
             &mut |r| hidpp_reply(&request, r).is_some(),
         );
-        self.unanswered.insert(key, pending.earlier + pending.sent);
-        let is_lookup = (feature_id, function) == (HIDPP_ROOT, HIDPP_GET_FEATURE);
-        if is_lookup && result.is_err() && pending.sent > 0 {
-            self.untrusted.insert(device);
+        let is_lookup = (feature_index, function) == (0, HIDPP_GET_FEATURE);
+        if is_lookup && result.is_err() && sent > 0 {
+            self.end_hidpp(col, device_index);
         }
-
-        let payload = match hidpp_reply(&request, &result?) {
-            Some(Ok(payload)) => payload,
-            Some(Err(code)) => {
-                return Err(ScanIoError::Transport(format!("HID++ error 0x{code:02X}")))
-            }
-            None => return Err(ScanIoError::NoReply),
-        };
-        if is_lookup {
-            let found = u16::from_be_bytes([params[0], params[1]]);
-            self.learn(&col.path, device_index, found, payload[0])?;
+        match hidpp_reply(&request, &result?) {
+            Some(Ok(payload)) => Ok(payload),
+            Some(Err(code)) => Err(ScanIoError::Transport(format!("HID++ error 0x{code:02X}"))),
+            None => Err(ScanIoError::NoReply),
         }
-        Ok(payload)
     }
 
-    /// Remembers where a feature is. Index 0 means the mouse does not have it. Indexes from 0x80
-    /// up are not plausible, and older receivers read that byte as a register command.
-    fn learn(
-        &mut self,
-        path: &str,
-        device_index: u8,
-        feature_id: u16,
-        index: u8,
-    ) -> Result<(), ScanIoError> {
-        let key = (path.to_string(), device_index, feature_id);
-        self.learned.remove(&key);
-        if !(1..0x80).contains(&index) {
-            return Ok(());
+    /// The next of 1..=15, never the same twice in a row. The count is shared by the whole
+    /// process, so a new scan does not believe a late reply to the one before it. 0 marks
+    /// notifications.
+    fn next_software_id(&mut self) -> u8 {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        loop {
+            let id = (NEXT.fetch_add(1, Ordering::Relaxed) % 15) as u8 + 1;
+            if id != self.last_software_id {
+                self.last_software_id = id;
+                return id;
+            }
         }
-        // No two features share an index, so one of the two answers was a late one.
-        let taken = self
-            .learned
-            .iter()
-            .any(|((p, d, _), &known)| p == path && *d == device_index && known == index);
-        if taken {
-            self.untrusted.insert((path.to_string(), device_index));
-            return Err(ScanIoError::Transport(format!(
-                "HID++ index {index} was given for two features"
-            )));
-        }
-        self.learned.insert(key, index);
-        Ok(())
+    }
+
+    /// Refuses everything to this HID++ device from now on, and forgets its indexes.
+    fn end_hidpp(&mut self, col: &ScanCollection, device_index: u8) {
+        self.learned
+            .retain(|(path, device, _), _| !(*path == col.path && *device == device_index));
+        self.untrusted.insert((col.path.clone(), device_index));
     }
 
     /// The target's own record of `col`. A collection whose layout could not be read is refused
@@ -416,35 +429,27 @@ impl<'a> GuardedIo<'a> {
 
     /// Sends a request that has already been checked, and waits for its reply.
     ///
-    /// Replies come from the collections `listen_on` picks. Late replies to the `pending` earlier
-    /// sends would pass `accept`, so they are waited for and thrown away before sending.
+    /// Replies come from the collections `listen_on` picks. `sent` counts the sends, also when
+    /// this fails.
     fn exchange(
         &self,
         col: &ScanCollection,
         request: &[u8],
         timeout: Duration,
         listen_on: &dyn Fn(&ScanCollection) -> bool,
-        pending: &mut Pending,
+        sent: &mut usize,
         accept: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Result<Vec<u8>, ScanIoError> {
         let mut listeners = self.open_listeners(listen_on)?;
-        while pending.earlier > 0 {
-            // A slow mouse's replies come one try apart, so waiting one try could just miss them.
-            match self.listen(&mut listeners, timeout * 2, accept)? {
-                Some(_) => pending.earlier -= 1,
-                None => pending.earlier = 0,
-            }
-        }
         for _ in 0..MAX_TRIES {
             self.check_cancel()?;
-            pending.sent += 1;
+            *sent += 1;
             match self.send(&col.path, request) {
                 // A write that timed out may still have reached the mouse.
                 Ok(()) | Err(HidError::Timeout(_)) => {}
                 Err(e) => return Err(io_error(e, ScanIoError::Transport)),
             }
             if let Some(reply) = self.listen(&mut listeners, timeout, accept)? {
-                pending.sent -= 1;
                 return Ok(reply);
             }
         }

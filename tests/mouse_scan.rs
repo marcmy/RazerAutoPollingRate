@@ -1078,11 +1078,20 @@ fn unplugged_code_survives_the_query_only_fallback() {
     );
 }
 
-/// A 20-byte HID++ long report.
+/// A 20-byte HID++ long report. Software ID 0x0B in `function` stands for the one the request
+/// used: the fake device and `scripted_form` translate it.
 fn hidpp(device: u8, feature_index: u8, function: u8, payload: &[u8]) -> Vec<u8> {
     let mut report = vec![0x11, device, feature_index, function];
     report.extend(payload);
     padded(&report, 20)
+}
+
+/// A sent HID++ request as scripts write it, with its software ID replaced by 0x0B.
+fn scripted_form(request: &[u8]) -> Vec<u8> {
+    assert_ne!(request[3] & 0x0F, 0, "software ID 0 marks notifications");
+    let mut request = request.to_vec();
+    request[3] = (request[3] & 0xF0) | 0x0B;
+    request
 }
 
 /// Scripts the root feature's answer to "which index has this feature?".
@@ -1115,10 +1124,9 @@ fn hidpp_request_uses_the_index_learned_from_the_mouse() {
         io.hidpp_request(col, 1, 0x8060, 1, [0; 3]).unwrap()[..2],
         [2, 0]
     );
-    assert_eq!(
-        hid.sent(),
-        vec![hidpp(1, 0, 0x0B, &[0x80, 0x60]), hidpp(1, 9, 0x1B, &[])]
-    );
+    let sent: Vec<_> = hid.sent().iter().map(|r| scripted_form(r)).collect();
+    let ask_root = hidpp(1, 0, 0x0B, &[0x80, 0x60]);
+    assert_eq!(sent, [ask_root.clone(), ask_root, hidpp(1, 9, 0x1B, &[])]);
 }
 
 #[test]
@@ -1211,7 +1219,7 @@ fn every_documented_hidpp_request_is_sent() {
             hid.on_output(&request, vec![request.clone()]);
             io.hidpp_request(col, device, feature, function, params)
                 .unwrap();
-            assert_eq!(hid.sent().last(), Some(&request));
+            assert_eq!(scripted_form(hid.sent().last().unwrap()), request);
         }
     }
 }
@@ -1265,27 +1273,11 @@ fn unlearned_hidpp_index_is_rejected() {
     // From 0x80 up, older receivers read this byte as a register command.
     lookup(&mut io, col, 3, 0x8060).unwrap();
     assert_unknown(&mut io, col, 3, 0x8060);
-    assert_eq!(hid.sent().len(), 3);
+    // Only an index that could be learned is asked for twice.
+    assert_eq!(hid.sent().len(), 4);
 
     // What one scan learned is not carried into another.
     assert_unknown(&mut guarded(&hid, &t), col, 1, 0x8060);
-}
-
-#[test]
-fn a_later_absent_answer_forgets_the_index() {
-    let t = wire_target(0x046D, 0xC094);
-    let col = &t.collections[1];
-    let hid = fake(&t);
-    let mut io = guarded(&hid, &t);
-    for index in [9, 0] {
-        hid.clear_output_replies();
-        on_lookup(&hid, 1, 0x8060, vec![hidpp(1, 0, 0x0B, &[index])]);
-        assert_eq!(lookup(&mut io, col, 1, 0x8060).unwrap()[0], index);
-    }
-    assert_eq!(
-        io.hidpp_request(col, 1, 0x8060, 1, [0; 3]),
-        Err(ScanIoError::NotAllowed)
-    );
 }
 
 #[test]
@@ -1312,7 +1304,7 @@ fn hidpp_ignores_replies_that_do_not_echo_the_request() {
     let reply = lookup(&mut guarded(&hid, &t), &t.collections[1], 1, 0x8060);
 
     assert_eq!(reply.unwrap()[0], 9);
-    assert_eq!(hid.sent().len(), 1);
+    assert_eq!(hid.sent().len(), 2);
 }
 
 #[test]
@@ -1357,26 +1349,6 @@ fn hidpp_needs_a_vendor_collection_that_carries_long_reports() {
     refused(&|c| c.output_len = 7);
     refused(&|c| c.usage_page = 0x0C);
     refused(&|c| c.read_error = Some(0));
-}
-
-/// A root reply names no feature, so a late answer to one lookup looks like the answer to the
-/// next. Believing it would send a command to the wrong feature, where the same function number
-/// may be a setter.
-#[test]
-fn late_lookup_reply_is_not_taken_for_the_next_lookup() {
-    let t = wire_target(0x046D, 0xC094);
-    let col = &t.collections[1];
-    let hid = fake(&t);
-    hid.stay_silent_for(1);
-    // Two sends, so two replies. The second stays queued when the first is accepted.
-    on_lookup(&hid, 1, 0x0001, vec![hidpp(1, 0, 0x0B, &[3]); 2]);
-    on_lookup(&hid, 1, 0x8060, vec![hidpp(1, 0, 0x0B, &[9])]);
-    let mut io = guarded(&hid, &t);
-
-    assert_eq!(lookup(&mut io, col, 1, 0x0001).unwrap()[0], 3);
-    assert_eq!(hid.sent().len(), 2);
-    assert_eq!(lookup(&mut io, col, 1, 0x8060).unwrap()[0], 9);
-    assert_eq!(hid.sent().len(), 3);
 }
 
 #[test]
@@ -1540,21 +1512,6 @@ fn contradicting_lookups_end_hidpp_for_that_device_index() {
     assert_hidpp_ended(&hid, &mut io, col, 1);
 }
 
-/// A mouse that takes longer than one try to answer also answers the retry, one try later.
-#[test]
-fn slow_mouse_answers_are_not_mixed_up() {
-    let t = wire_target(0x046D, 0xC094);
-    let col = &t.collections[1];
-    let hid = fake(&t);
-    hid.delay_replies(Duration::from_millis(700));
-    on_lookup(&hid, 1, 0x0001, vec![hidpp(1, 0, 0x0B, &[3])]);
-    on_lookup(&hid, 1, 0x8060, vec![hidpp(1, 0, 0x0B, &[9])]);
-    let mut io = guarded(&hid, &t);
-
-    assert_eq!(lookup(&mut io, col, 1, 0x0001).unwrap()[0], 3);
-    assert_eq!(lookup(&mut io, col, 1, 0x8060).unwrap()[0], 9);
-}
-
 /// Two interfaces can both speak HID++ with the same device indexes. Their replies look alike.
 #[test]
 fn hidpp_replies_count_only_from_the_interface_that_was_asked() {
@@ -1582,4 +1539,174 @@ fn hidpp_replies_count_only_from_the_interface_that_was_asked() {
         lookup(&mut guarded(&hid, &t), col, 1, 0x8060),
         Err(ScanIoError::Transport(_))
     ));
+}
+
+#[test]
+fn each_hidpp_request_has_its_own_software_id_and_its_tries_share_it() {
+    let t = wire_target(0x046D, 0xC094);
+    let col = &t.collections[1];
+    let hid = fake(&t);
+    on_lookup(&hid, 1, 0x8060, vec![hidpp(1, 0, 0x0B, &[9])]);
+    hid.stay_silent_for(2);
+    let mut io = guarded(&hid, &t);
+
+    lookup(&mut io, col, 1, 0x8060).unwrap();
+
+    let sent = hid.sent();
+    assert_eq!(sent.len(), 4);
+    assert_eq!(sent[0], sent[1]);
+    assert_eq!(sent[0], sent[2]);
+    assert_ne!(
+        sent[2][3], sent[3][3],
+        "the confirming lookup needs a new ID"
+    );
+    assert_eq!(scripted_form(&sent[2]), scripted_form(&sent[3]));
+}
+
+/// A root reply names no feature, so a late answer to one lookup looks like the answer to the
+/// next. Here every answer comes one send late, and the first feature is absent, so no learned
+/// index contradicts the mix-up. Believing it teaches 0x0005 the index of 0x8060, whose function
+/// 2 sets the rate.
+#[test]
+fn late_replies_never_turn_a_read_into_a_setter() {
+    let t = wire_target(0x046D, 0xC094);
+    let col = &t.collections[1];
+    let hid = fake(&t);
+    hid.reply_one_send_late();
+    for (feature, index) in [(0x0001, 0), (0x8060, 9), (0x0005, 3)] {
+        on_lookup(&hid, 1, feature, vec![hidpp(1, 0, 0x0B, &[index])]);
+    }
+    hid.on_output(&[0x11, 1, 3, 0x2B], vec![hidpp(1, 3, 0x2B, &[3])]);
+    let mut io = guarded(&hid, &t);
+
+    let found = [0x0001, 0x8060, 0x0005].map(|f| lookup(&mut io, col, 1, f).map(|p| p[0]));
+    let device_type = io.hidpp_request(col, 1, 0x0005, 2, [0; 3]).map(|p| p[0]);
+
+    let setter = |r: &Vec<u8>| r[2] == 9 && r[3] >> 4 == 2;
+    assert!(!hid.sent().iter().any(setter), "sent {:02X?}", hid.sent());
+    assert_eq!(found, [Ok(0), Ok(9), Ok(3)]);
+    assert_eq!(device_type, Ok(3));
+}
+
+#[test]
+fn late_reply_from_a_cancelled_scan_is_not_believed_by_the_next() {
+    let t = wire_target(0x046D, 0xC094);
+    let col = &t.collections[1];
+    let hid = fake(&t);
+    hid.reply_one_send_late();
+    on_lookup(&hid, 1, 0x0005, vec![hidpp(1, 0, 0x0B, &[3])]);
+    on_lookup(&hid, 1, 0x8060, vec![hidpp(1, 0, 0x0B, &[9])]);
+
+    let cancel = CancelFlag::default();
+    let mut cancelled = GuardedIo::new(&hid, &t, cancel.clone());
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        cancel.cancel();
+    });
+    assert_eq!(
+        lookup(&mut cancelled, col, 1, 0x0005),
+        Err(ScanIoError::Cancelled)
+    );
+    canceller.join().unwrap();
+    assert_eq!(hid.sent().len(), 1);
+
+    // The first send here brings the old answer, index 3.
+    assert_eq!(
+        lookup(&mut guarded(&hid, &t), col, 1, 0x8060).map(|p| p[0]),
+        Ok(9)
+    );
+}
+
+#[test]
+fn disagreeing_confirmation_learns_nothing_and_ends_hidpp() {
+    let t = wire_target(0x046D, 0xC094);
+    let col = &t.collections[1];
+    for second in [4, 0, 0x80] {
+        let hid = fake(&t);
+        on_lookup(&hid, 1, 0x0001, vec![hidpp(1, 0, 0x0B, &[1])]);
+        hid.on_output_in_turn(
+            &[0x11, 1, 0x00, 0x0B, 0x80, 0x60],
+            [9, second]
+                .map(|index| vec![hidpp(1, 0, 0x0B, &[index])])
+                .to_vec(),
+        );
+        let mut io = guarded(&hid, &t);
+        lookup(&mut io, col, 1, 0x0001).unwrap();
+        assert!(matches!(
+            lookup(&mut io, col, 1, 0x8060),
+            Err(ScanIoError::Transport(_))
+        ));
+        assert_hidpp_ended(&hid, &mut io, col, 1);
+    }
+}
+
+#[test]
+fn unanswered_confirmation_ends_hidpp_and_an_error_reply_only_learns_nothing() {
+    let t = wire_target(0x046D, 0xC094);
+    let col = &t.collections[1];
+    let prefix = [0x11, 1, 0x00, 0x0B, 0x80, 0x60];
+    let answer = vec![hidpp(1, 0, 0x0B, &[9])];
+
+    let hid = fake(&t);
+    hid.on_output_in_turn(&prefix, vec![answer.clone(), vec![]]);
+    let mut io = guarded(&hid, &t);
+    assert_eq!(lookup(&mut io, col, 1, 0x8060), Err(ScanIoError::NoReply));
+    assert_eq!(hid.sent().len(), 4);
+    assert_hidpp_ended(&hid, &mut io, col, 1);
+
+    let hid = fake(&t);
+    let error = vec![hidpp(1, 0xFF, 0x00, &[0x0B, 0x05])];
+    hid.on_output_in_turn(&prefix, vec![answer.clone(), error, answer]);
+    let mut io = guarded(&hid, &t);
+    assert!(matches!(
+        lookup(&mut io, col, 1, 0x8060),
+        Err(ScanIoError::Transport(_))
+    ));
+    assert_eq!(
+        io.hidpp_request(col, 1, 0x8060, 1, [0; 3]),
+        Err(ScanIoError::NotAllowed)
+    );
+    assert_eq!(lookup(&mut io, col, 1, 0x8060).unwrap()[0], 9);
+}
+
+#[test]
+fn later_lookup_with_another_index_ends_hidpp() {
+    let t = wire_target(0x046D, 0xC094);
+    let col = &t.collections[1];
+    for later in [0, 4, 0x80] {
+        let hid = fake(&t);
+        let mut io = guarded(&hid, &t);
+        on_lookup(&hid, 1, 0x8060, vec![hidpp(1, 0, 0x0B, &[9])]);
+        // Asking again is fine while the answer stays the same.
+        for _ in 0..2 {
+            assert_eq!(lookup(&mut io, col, 1, 0x8060).unwrap()[0], 9);
+        }
+        hid.clear_output_replies();
+        on_lookup(&hid, 1, 0x8060, vec![hidpp(1, 0, 0x0B, &[later])]);
+        assert!(matches!(
+            lookup(&mut io, col, 1, 0x8060),
+            Err(ScanIoError::Transport(_))
+        ));
+        assert_hidpp_ended(&hid, &mut io, col, 1);
+    }
+}
+
+/// Other software can use the same software ID at the same moment, and its reply looks exactly
+/// like ours.
+#[test]
+fn one_reply_to_other_software_cannot_teach_an_index() {
+    let t = wire_target(0x046D, 0xC094);
+    let col = &t.collections[1];
+    let hid = fake(&t);
+    let (theirs, ours) = (hidpp(1, 0, 0x0B, &[3]), hidpp(1, 0, 0x0B, &[9]));
+    hid.on_output_in_turn(
+        &[0x11, 1, 0x00, 0x0B, 0x80, 0x60],
+        vec![vec![theirs], vec![ours]],
+    );
+    let mut io = guarded(&hid, &t);
+    assert!(matches!(
+        lookup(&mut io, col, 1, 0x8060),
+        Err(ScanIoError::Transport(_))
+    ));
+    assert_hidpp_ended(&hid, &mut io, col, 1);
 }

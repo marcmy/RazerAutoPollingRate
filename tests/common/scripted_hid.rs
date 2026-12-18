@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use razerautopollingrate::hardware::scan::{ScanCollection, ScanTarget};
 use razerautopollingrate::hardware::win_hid::{
@@ -13,16 +13,15 @@ use razerautopollingrate::hardware::win_hid::{
     HidPlatform,
 };
 
-#[derive(Clone)]
 struct ScriptedOutput {
     request_prefix: Vec<u8>,
     /// The only path that can read the replies. `None` lets any input handle read them.
     from: Option<String>,
-    replies: Vec<Vec<u8>>,
+    /// The replies to each matching send in turn. The last one repeats.
+    turns: VecDeque<Vec<Vec<u8>>>,
 }
 
 struct QueuedInput {
-    ready: Instant,
     from: Option<String>,
     report: Vec<u8>,
 }
@@ -44,7 +43,8 @@ struct State {
     read_fail_codes: Vec<(String, u32)>,
     send_fail_code: Option<u32>,
     silent_sends: usize,
-    reply_delay: Duration,
+    one_send_late: bool,
+    held_back: Vec<QueuedInput>,
 }
 
 impl State {
@@ -86,21 +86,54 @@ impl State {
             self.silent_sends -= 1;
             return;
         }
+        let software_id = hidpp_software_id(report);
+        let mut request = report.to_vec();
+        translate_software_id(&mut request, software_id, SCRIPTED_SOFTWARE_ID);
         let scripted = self
             .output_replies
-            .iter()
-            .find(|o| report.starts_with(&o.request_prefix))
-            .cloned();
+            .iter_mut()
+            .find(|o| request.starts_with(&o.request_prefix));
+        let mut replies = Vec::new();
         if let Some(output) = scripted {
-            let ready = Instant::now() + self.reply_delay;
-            for report in output.replies {
-                self.input_queue.push_back(QueuedInput {
-                    ready,
-                    from: output.from.clone(),
-                    report,
-                });
+            let turn = match output.turns.len() {
+                0 | 1 => output.turns.front().cloned(),
+                _ => output.turns.pop_front(),
+            };
+            for mut report in turn.unwrap_or_default() {
+                translate_software_id(&mut report, SCRIPTED_SOFTWARE_ID, software_id);
+                let from = output.from.clone();
+                replies.push(QueuedInput { from, report });
             }
         }
+        if self.one_send_late {
+            std::mem::swap(&mut self.held_back, &mut replies);
+        }
+        self.input_queue.extend(replies);
+    }
+}
+
+/// Scripts write this software ID in HID++ requests and replies to mean "the one the request
+/// used", because real requests use a different one each time.
+const SCRIPTED_SOFTWARE_ID: u8 = 0x0B;
+
+fn hidpp_software_id(report: &[u8]) -> u8 {
+    match report {
+        [0x11, _, _, function, ..] => function & 0x0F,
+        _ => SCRIPTED_SOFTWARE_ID,
+    }
+}
+
+/// Rotates the software ID of a HID++ report so that `from` becomes `to`. Every other ID stays
+/// different from `to`, so a scripted reply to other software never matches by chance.
+fn translate_software_id(report: &mut [u8], from: u8, to: u8) {
+    let function = match report {
+        [0x10 | 0x11, _, 0xFF | 0x8F, _, function, ..] => function,
+        [0x11, _, _, function, ..] => function,
+        _ => return,
+    };
+    let id = *function & 0x0F;
+    if id != 0 && from != 0 && to != 0 {
+        *function = (*function & 0xF0) | ((id + 15 + to - from - 1) % 15 + 1);
     }
 }
 
@@ -134,26 +167,31 @@ impl ScriptedHid {
     /// After an output report starting with `request_prefix` is sent, `replies` are queued for
     /// input handles to read.
     pub fn on_output(&self, request_prefix: &[u8], replies: Vec<Vec<u8>>) {
-        self.script_output(None, request_prefix, replies);
+        self.script_output(None, request_prefix, vec![replies]);
     }
 
     /// Like `on_output`, but only input handles opened on `path` read the replies.
     pub fn on_output_from(&self, path: &str, request_prefix: &[u8], replies: Vec<Vec<u8>>) {
-        self.script_output(Some(path.to_string()), request_prefix, replies);
+        self.script_output(Some(path.to_string()), request_prefix, vec![replies]);
     }
 
-    fn script_output(&self, from: Option<String>, request_prefix: &[u8], replies: Vec<Vec<u8>>) {
+    /// Like `on_output`, but each matching send gets the next of `turns`. The last one repeats.
+    pub fn on_output_in_turn(&self, request_prefix: &[u8], turns: Vec<Vec<Vec<u8>>>) {
+        self.script_output(None, request_prefix, turns);
+    }
+
+    fn script_output(&self, from: Option<String>, request_prefix: &[u8], turns: Vec<Vec<Vec<u8>>>) {
         let mut s = self.state.lock().unwrap();
         s.output_replies.push(ScriptedOutput {
             request_prefix: request_prefix.to_vec(),
             from,
-            replies,
+            turns: turns.into(),
         });
     }
 
-    /// Replies to later output reports arrive this long after the report was sent.
-    pub fn delay_replies(&self, delay: Duration) {
-        self.state.lock().unwrap().reply_delay = delay;
+    /// From now on the replies to each output report arrive only once the next one is sent.
+    pub fn reply_one_send_late(&self) {
+        self.state.lock().unwrap().one_send_late = true;
     }
 
     /// Forgets every scripted output reply, so a request can be scripted again.
@@ -243,11 +281,10 @@ impl HidInputHandle for ScriptedInput {
         let mut s = self.state.lock().unwrap();
         s.failure("HID ReadFile failed")?;
         State::path_failure(&s.read_fail_codes, &self.path, "HID ReadFile failed")?;
-        let now = Instant::now();
         let next = s
             .input_queue
             .iter()
-            .position(|q| q.ready <= now && q.from.as_ref().is_none_or(|path| *path == self.path));
+            .position(|q| q.from.as_ref().is_none_or(|path| *path == self.path));
         let Some(reply) = next.and_then(|i| s.input_queue.remove(i)) else {
             // A real read waits this long before it times out.
             drop(s);
