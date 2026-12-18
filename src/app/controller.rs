@@ -149,6 +149,55 @@ pub fn wireless_timeout_should_check(input: &WirelessWaitInput) -> bool {
     input.monitor_ready && input.remaining_until_idle_ms == 0
 }
 
+/// Total checks allowed while the screen is locked or the display is off when the
+/// transition check fails or does not land on the inactive target (first attempt included).
+pub const INACTIVE_SCREEN_MAX_CHECK_ATTEMPTS: u8 = 3;
+
+/// Recheck policy while the screen is locked or the display is off, for every backend
+/// (Razer included): the transition check applies the inactive rate once, then RAPR sends no
+/// further device traffic until unlock / display-on. Only an unsettled transition check is
+/// retried, at the normal polling interval, up to [`INACTIVE_SCREEN_MAX_CHECK_ATTEMPTS`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct InactiveScreenChecks {
+    settled: bool,
+    failed_attempts: u8,
+}
+
+impl InactiveScreenChecks {
+    /// Re-arms the policy on a lock/unlock or display transition, or on an invalidating
+    /// event (USB change, system resume) that warrants a fresh attempt budget.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Records the outcome of a check that ran while the screen was inactive.
+    pub fn record(&mut self, settled: bool) {
+        if settled {
+            self.settled = true;
+        } else {
+            self.settled = false;
+            self.failed_attempts = self.failed_attempts.saturating_add(1);
+        }
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.settled
+    }
+
+    /// True only while an unsettled check still has retry budget left.
+    pub fn retry_pending(&self) -> bool {
+        !self.settled
+            && self.failed_attempts > 0
+            && self.failed_attempts < INACTIVE_SCREEN_MAX_CHECK_ATTEMPTS
+    }
+
+    /// Wait before the next polling check while the screen is inactive: a bounded retry,
+    /// otherwise none (the worker sleeps until unlock, display-on, or another OS event).
+    pub fn next_wait(&self, interval: Duration) -> Option<Duration> {
+        self.retry_pending().then_some(interval)
+    }
+}
+
 pub struct VerifiedWirelessFastPathInput<'a> {
     pub first_run: bool,
     pub force_usb_refresh: bool,
@@ -473,6 +522,10 @@ struct BackendEngine {
     has_running_mode_rules: bool,
     session_locked: bool,
     display_off: bool,
+    inactive_screen_checks: InactiveScreenChecks,
+    /// Outcome of the most recent polling check: false after an error, a rate that did not
+    /// land on the target, or a failed Turbo transaction.
+    last_check_settled: bool,
     force_usb_refresh: bool,
     verified_wireless_state: Option<VerifiedWirelessState>,
     last_active_profile: Option<u8>,
@@ -569,6 +622,8 @@ impl BackendEngine {
             has_running_mode_rules: false,
             session_locked: false,
             display_off: false,
+            inactive_screen_checks: InactiveScreenChecks::default(),
+            last_check_settled: true,
             force_usb_refresh: true,
             verified_wireless_state: None,
             last_active_profile: None,
@@ -772,6 +827,14 @@ impl BackendEngine {
     }
 
     fn check_polling_rate(&mut self, first_run: bool) {
+        self.last_check_settled = true;
+        self.check_polling_rate_inner(first_run);
+        if self.session_locked || self.display_off {
+            self.inactive_screen_checks.record(self.last_check_settled);
+        }
+    }
+
+    fn check_polling_rate_inner(&mut self, first_run: bool) {
         let now_mono = monotonic_ms(self.shared.start_instant);
         let now_epoch = epoch_ms();
         let was_verified_wireless = self.last_verified_wireless_crazylight;
@@ -1579,6 +1642,9 @@ impl BackendEngine {
                 self.runtime.battery_error = None;
             }
 
+            if turbo_failed || polling_rate != target_rate {
+                self.last_check_settled = false;
+            }
             if !turbo_failed
                 && polling_rate == target_rate
                 && (!manage_turbo || self.runtime.turbo_mode == Some(turbo_target))
@@ -1653,6 +1719,7 @@ impl BackendEngine {
     }
 
     fn handle_polling_error(&mut self, error_message: &str) {
+        self.last_check_settled = false;
         self.idle_policy.reset();
         self.verified_wireless_state = None;
         self.last_active_profile = None;
@@ -2275,9 +2342,12 @@ impl BackendEngine {
         let poll_wait: Option<Duration> = if !self.detection_enabled && !self.turbo_automation_used
         {
             None
-        } else if display_or_session_inactive && self.last_verified_wireless_crazylight {
-            // Screen locked or display off and inactive rate verified: zero wakeups until unlock/on.
-            None
+        } else if display_or_session_inactive {
+            // Screen locked or display off: the transition check already applied the inactive
+            // rate, so no backend (Razer included) is rechecked until unlock / display-on.
+            // Only an unsettled transition check gets a bounded retry.
+            self.inactive_screen_checks
+                .next_wait(Duration::from_millis(interval))
         } else if self.idle_policy.is_paused() {
             // Wireless CrazyLight idle: zero periodic wakeups unless in the brief 1.5s miss-grace
             // window or running-process/diagnostic polling is explicitly configured.
@@ -2399,7 +2469,11 @@ impl BackendEngine {
                 }
             }
 
-            if timed_out {
+            if timed_out && (self.session_locked || self.display_off) {
+                if self.inactive_screen_checks.retry_pending() {
+                    need_check = true;
+                }
+            } else if timed_out {
                 let needs_running_poll = self.has_running_mode_rules
                     || self.settings.diagnostic_logging
                     || self.settings.detection_mode != DetectionMode::Foreground;
@@ -2426,6 +2500,7 @@ impl BackendEngine {
                         }
                     }
                     WorkerCommand::DeviceChanged => {
+                        self.inactive_screen_checks.reset();
                         self.idle_policy.reset();
                         self.force_usb_refresh = true;
                         self.verified_wireless_state = None;
@@ -2434,7 +2509,11 @@ impl BackendEngine {
                     }
                     WorkerCommand::SessionLocked(locked) => {
                         if self.session_locked != locked {
+                            let was_inactive = self.session_locked || self.display_off;
                             self.session_locked = locked;
+                            if was_inactive != (self.session_locked || self.display_off) {
+                                self.inactive_screen_checks.reset();
+                            }
                             if !locked {
                                 self.foreground_cache.clear();
                                 self.force_usb_refresh = true;
@@ -2446,7 +2525,11 @@ impl BackendEngine {
                     }
                     WorkerCommand::DisplayOff(off) => {
                         if self.display_off != off {
+                            let was_inactive = self.session_locked || self.display_off;
                             self.display_off = off;
+                            if was_inactive != (self.session_locked || self.display_off) {
+                                self.inactive_screen_checks.reset();
+                            }
                             if !off {
                                 self.foreground_cache.clear();
                                 self.force_usb_refresh = true;
@@ -2460,6 +2543,7 @@ impl BackendEngine {
                         close_all_native_hid_output_handles();
                     }
                     WorkerCommand::SystemResumed => {
+                        self.inactive_screen_checks.reset();
                         self.idle_policy.reset();
                         self.verified_wireless_state = None;
                         self.last_active_profile = None;
@@ -2489,6 +2573,7 @@ impl BackendEngine {
                                 .activity_tracker
                                 .lock()
                                 .map(|mut t| t.handle_raw_event(&ev, now_mono));
+                            self.inactive_screen_checks.reset();
                             self.idle_policy.reset();
                             self.force_usb_refresh = true;
                             self.verified_wireless_state = None;

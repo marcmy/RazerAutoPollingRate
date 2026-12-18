@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use razerautopollingrate::app::controller::{
     can_use_verified_wireless_fast_path, compute_verified_wireless_wait,
-    wireless_timeout_should_check, VerifiedWirelessFastPathInput, VerifiedWirelessState,
-    WirelessWaitInput,
+    wireless_timeout_should_check, InactiveScreenChecks, VerifiedWirelessFastPathInput,
+    VerifiedWirelessState, WirelessWaitInput, INACTIVE_SCREEN_MAX_CHECK_ATTEMPTS,
 };
 
 use razerautopollingrate::config::app_config::DetectionMode;
@@ -1768,4 +1768,50 @@ fn raw_input_aligned_buffer_satisfies_alignment_on_stack_and_heap_paths() {
     assert!(heap_bytes as usize >= odd_req);
     assert!(buf.heap_capacity_bytes() >= odd_req);
     assert_eq!((buf.heap_ptr() as usize) % align, 0);
+}
+
+#[test]
+fn inactive_screen_stops_rechecks_after_settled_check_and_bounds_failed_retries() {
+    let interval = std::time::Duration::from_millis(1500);
+
+    // Lock / display-off transition: before the transition check runs, nothing is scheduled
+    // (the lock event itself triggers that check).
+    let mut checks = InactiveScreenChecks::default();
+    assert!(!checks.retry_pending());
+    assert_eq!(checks.next_wait(interval), None);
+
+    // Razer (or any backend) lands on the inactive rate: no further rechecks until unlock.
+    checks.record(true);
+    assert!(checks.is_settled());
+    assert!(!checks.retry_pending());
+    assert_eq!(checks.next_wait(interval), None);
+
+    // A failing transition check is retried at the normal interval, at most
+    // INACTIVE_SCREEN_MAX_CHECK_ATTEMPTS checks in total, then the worker sleeps.
+    checks.reset();
+    for attempt in 1..INACTIVE_SCREEN_MAX_CHECK_ATTEMPTS {
+        checks.record(false);
+        assert!(
+            checks.retry_pending(),
+            "attempt {attempt} must allow a retry"
+        );
+        assert_eq!(checks.next_wait(interval), Some(interval));
+    }
+    checks.record(false);
+    assert!(!checks.retry_pending());
+    assert_eq!(checks.next_wait(interval), None);
+
+    // A retry that succeeds settles immediately.
+    checks.reset();
+    checks.record(false);
+    checks.record(true);
+    assert!(checks.is_settled());
+    assert_eq!(checks.next_wait(interval), None);
+
+    // A later event-driven check (USB change while locked) that fails re-opens a bounded retry,
+    // and unlock / resume / device changes re-arm a fresh budget via reset().
+    checks.record(false);
+    assert!(checks.retry_pending());
+    checks.reset();
+    assert_eq!(checks, InactiveScreenChecks::default());
 }
