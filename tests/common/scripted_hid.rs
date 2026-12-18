@@ -34,6 +34,7 @@ struct State {
     pending_feature: Option<Vec<u8>>,
     input_queue: VecDeque<QueuedInput>,
     sent: Vec<Vec<u8>>,
+    feature_read_lens: Vec<usize>,
     written: Vec<Vec<u8>>,
     legacy_sent: Vec<Vec<u8>>,
     opened: Vec<String>,
@@ -250,6 +251,11 @@ impl ScriptedHid {
         self.state.lock().unwrap().sent.clone()
     }
 
+    /// The length asked for by each `get_feature_report`, in order.
+    pub fn feature_read_lengths(&self) -> Vec<usize> {
+        self.state.lock().unwrap().feature_read_lens.clone()
+    }
+
     /// Output reports sent through `write_output_report`.
     pub fn sent_by_write_output_report(&self) -> Vec<Vec<u8>> {
         self.state.lock().unwrap().written.clone()
@@ -322,9 +328,10 @@ impl HidFeatureHandle for ScriptedFeature {
         Ok(data.len())
     }
 
-    fn get_feature_report(&mut self, _report_id: u8, _len: usize) -> Result<Vec<u8>, HidError> {
+    fn get_feature_report(&mut self, _report_id: u8, len: usize) -> Result<Vec<u8>, HidError> {
         let mut s = self.state.lock().unwrap();
         s.failure("HidD_GetFeature failed")?;
+        s.feature_read_lens.push(len);
         let request = s.pending_feature.clone().unwrap_or_default();
         s.feature_replies
             .iter_mut()

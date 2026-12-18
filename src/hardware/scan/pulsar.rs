@@ -7,7 +7,7 @@ use crate::hardware::devices::pulsar_device_spec;
 use crate::hardware::pulsar_protocol::{
     build_command_packet, build_memory_read_packet, decode_polling_rate,
     parse_active_profile_reply, parse_memory_read_reply, value_complement, CMD_GET_ACTIVE_PROFILE,
-    POLLING_RATE_ADDRESS, REPORT_ID, REPORT_SIZE,
+    CMD_READ_MEMORY, POLLING_RATE_ADDRESS, REPORT_ID, REPORT_SIZE,
 };
 
 use super::wire::{GuardedIo, ScanIoError};
@@ -62,7 +62,10 @@ fn read_rate(
     if let Err(error) = exchange(io, col, &profile, &mut replies, &|r| {
         parse_active_profile_reply(r).is_ok()
     }) {
-        return Ok((ProbeOutcome::from_error(error)?, replies));
+        return Ok((
+            outcome_of(error, &replies, CMD_GET_ACTIVE_PROFILE, None)?,
+            replies,
+        ));
     }
 
     let Ok(read) = build_memory_read_packet(POLLING_RATE_ADDRESS, 2) else {
@@ -73,7 +76,10 @@ fn read_rate(
         parse_memory_read_reply(r, POLLING_RATE_ADDRESS, 2).is_ok()
     }) {
         Ok(reply) => reply,
-        Err(error) => return Ok((ProbeOutcome::from_error(error)?, replies)),
+        Err(error) => {
+            let outcome = outcome_of(error, &replies, CMD_READ_MEMORY, Some(POLLING_RATE_ADDRESS))?;
+            return Ok((outcome, replies));
+        }
     };
     let outcome = match parse_memory_read_reply(&reply, POLLING_RATE_ADDRESS, 2).as_deref() {
         // The mouse stores each value next to its complement.
@@ -84,6 +90,26 @@ fn read_rate(
         _ => ProbeOutcome::Unexpected,
     };
     Ok((outcome, replies))
+}
+
+/// Like `ProbeOutcome::from_error`, except that an unanswered command is `Unexpected` when the
+/// mouse did reply to it with something that failed its checks (a bad checksum or length). Replies
+/// to other commands, or to other addresses, are somebody else's traffic.
+fn outcome_of(
+    error: ScanIoError,
+    heard: &[Vec<u8>],
+    command: u8,
+    address: Option<u16>,
+) -> Result<ProbeOutcome, ScanIoError> {
+    let to_us = |r: &Vec<u8>| {
+        r.first() == Some(&REPORT_ID)
+            && r.get(1) == Some(&command)
+            && address.is_none_or(|a| r.get(3..5).is_some_and(|b| b == a.to_be_bytes()))
+    };
+    if error == ScanIoError::NoReply && heard.iter().any(to_us) {
+        return Ok(ProbeOutcome::Unexpected);
+    }
+    ProbeOutcome::from_error(error)
 }
 
 /// Sends `request` and keeps every report heard, but accepts only an answer to it. Traffic from

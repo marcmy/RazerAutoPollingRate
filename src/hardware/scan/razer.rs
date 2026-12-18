@@ -8,13 +8,17 @@ use std::thread::sleep;
 use std::time::Duration;
 
 use crate::config::rates::get_rate_for_report_byte;
+use crate::hardware::devices::razer_device_spec;
 use crate::hardware::razer_reports::{get_razer_report, RAZER_REPORT_LENGTH};
 
 use super::wire::{GuardedIo, ScanIoError};
 use super::{remember_reply, ProbeOutcome, ProbeResult, Protocol, ScanCollection, ScanTarget};
 
-/// A feature report is the report ID followed by the 90-byte report.
-const FEATURE_LEN: usize = RAZER_REPORT_LENGTH + 1;
+/// A feature report is the report ID followed by the 90-byte report. A collection may declare a
+/// longer one, and then the whole length is sent and read.
+const MIN_FEATURE_LEN: usize = RAZER_REPORT_LENGTH + 1;
+/// The transaction ID both requests use. A reply that echoes another one is not ours.
+const TRANSACTION_ID: u8 = 0x1F;
 /// The mouse needs a moment before its reply is there.
 const REPLY_WAIT: Duration = Duration::from_millis(100);
 const BUSY_WAIT: Duration = Duration::from_millis(50);
@@ -50,13 +54,24 @@ impl Command {
         }
     }
 
-    /// The feature report to send: the report ID, then the same report the allowlist holds.
-    fn request(self) -> Vec<u8> {
+    /// The first argument of the request, which the reply is expected to echo.
+    fn argument(self) -> u8 {
+        match self {
+            Self::Current => 0x00,
+            Self::Classic => 0x01,
+        }
+    }
+
+    /// The feature report to send: the report ID, then the same report the allowlist holds,
+    /// padded with zeros to the collection's report length.
+    fn request(self, len: usize) -> Vec<u8> {
         let report = match self {
-            Self::Current => get_razer_report(0x1F, 0x00, 0xC0, 0x01, 0, 0),
-            Self::Classic => get_razer_report(0x1F, 0x00, 0x8E, 0x02, 0x01, 0),
+            Self::Current => get_razer_report(TRANSACTION_ID, 0x00, 0xC0, 0x01, self.argument(), 0),
+            Self::Classic => get_razer_report(TRANSACTION_ID, 0x00, 0x8E, 0x02, self.argument(), 0),
         };
-        [&[0x00], report.as_slice()].concat()
+        let mut request = [&[0x00], report.as_slice()].concat();
+        request.resize(len.max(MIN_FEATURE_LEN), 0);
+        request
     }
 
     fn outcome(self, value: u8) -> ProbeOutcome {
@@ -76,6 +91,10 @@ enum Reply {
     Busy,
     NotSupported,
     Value(u8),
+    /// Answers the command, but echoes another transaction ID or first argument than the request
+    /// had. Another program's reply to the same command looks like this, and so might a mouse
+    /// that does not echo them.
+    NotEchoed,
     /// Wrong length, an echo of another command, a bad checksum or an unknown status.
     Invalid,
 }
@@ -92,11 +111,16 @@ fn check(command: Command, feature_report: &[u8]) -> Reply {
     if report[6..8] != [0x00, command.id()] || report[88] != checksum {
         return Reply::Invalid;
     }
+    if !matches!(report[0], STATUS_OK | STATUS_BUSY | STATUS_NOT_SUPPORTED) {
+        return Reply::Invalid;
+    }
+    if report[1] != TRANSACTION_ID || report[8] != command.argument() {
+        return Reply::NotEchoed;
+    }
     match report[0] {
         STATUS_OK => Reply::Value(report[9]),
         STATUS_BUSY => Reply::Busy,
-        STATUS_NOT_SUPPORTED => Reply::NotSupported,
-        _ => Reply::Invalid,
+        _ => Reply::NotSupported,
     }
 }
 
@@ -107,8 +131,10 @@ pub fn probe(io: &mut GuardedIo<'_>, target: &ScanTarget) -> Result<Vec<ProbeRes
     let suitable: Vec<&ScanCollection> = target
         .collections
         .iter()
-        .filter(|c| c.read_error.is_none() && usize::from(c.feature_len) >= FEATURE_LEN)
+        .filter(|c| c.read_error.is_none() && usize::from(c.feature_len) >= MIN_FEATURE_LEN)
         .collect();
+    // Only the HyperPolling read on mice the app already drives has been tried on hardware.
+    let known_product = razer_device_spec(target.product_id).is_some();
     let mut results = Vec::new();
     for command in [Command::Current, Command::Classic] {
         for &col in &suitable {
@@ -120,7 +146,7 @@ pub fn probe(io: &mut GuardedIo<'_>, target: &ScanTarget) -> Result<Vec<ProbeRes
                 collection: col.collection,
                 outcome,
                 replies,
-                tested_on_hardware: matches!(command, Command::Current),
+                tested_on_hardware: matches!(command, Command::Current) && known_product,
                 app_has_code: matches!(command, Command::Current),
                 hidpp: None,
             });
@@ -144,16 +170,26 @@ fn read_rate(
     col: &ScanCollection,
     command: Command,
 ) -> Result<(ProbeOutcome, Vec<Vec<u8>>), ScanIoError> {
-    let request = command.request();
+    let request = command.request(usize::from(col.feature_len));
     let mut replies = Vec::new();
     let mut outcome = ProbeOutcome::NoReply;
     for _ in 0..MAX_SENDS {
         match send_and_read(io, col, command, &request, &mut replies)? {
             Step::Done(done) => return Ok((done, replies)),
-            Step::Retry(last) => outcome = last,
+            // Keep the most informative of the replies seen.
+            Step::Retry(last) if rank(&last) >= rank(&outcome) => outcome = last,
+            Step::Retry(_) => {}
         }
     }
     Ok((outcome, replies))
+}
+
+fn rank(outcome: &ProbeOutcome) -> u8 {
+    match outcome {
+        ProbeOutcome::Answered { .. } => 2,
+        ProbeOutcome::Unexpected => 1,
+        _ => 0,
+    }
 }
 
 fn send_and_read(
@@ -174,7 +210,7 @@ fn send_and_read(
     }
     sleep(REPLY_WAIT);
     for read in 0..MAX_READS {
-        let reply = match io.feature_get(col, 0x00, FEATURE_LEN) {
+        let reply = match io.feature_get(col, 0x00, request.len()) {
             Ok(reply) => reply,
             Err(error) => return settle(error),
         };
@@ -183,6 +219,13 @@ fn send_and_read(
             Reply::Value(value) => return Ok(Step::Done(command.outcome(value))),
             Reply::NotSupported => return Ok(Step::Done(ProbeOutcome::NotSupported)),
             Reply::Invalid => return Ok(Step::Retry(ProbeOutcome::Unexpected)),
+            Reply::NotEchoed => {
+                return Ok(Step::Retry(ProbeOutcome::Answered {
+                    note: "The reply's transaction ID or argument did not match the request, \
+                           so its value was not used"
+                        .to_string(),
+                }))
+            }
             // Busy means read again, not send again.
             Reply::Busy if read + 1 < MAX_READS => sleep(BUSY_WAIT),
             Reply::Busy => {}
