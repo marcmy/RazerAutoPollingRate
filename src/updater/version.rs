@@ -51,7 +51,7 @@ pub fn parse_rolling_version(raw: &str) -> Option<RollingVersion> {
     )
     .ok()?;
     let timestamp_ms = dt
-        .to_zoned(TimeZone::UTC)
+        .to_zoned_datetime(TimeZone::UTC)
         .ok()?
         .timestamp()
         .as_millisecond();
