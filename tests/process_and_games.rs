@@ -756,3 +756,39 @@ fn game_activity_distinguishes_exact_steam_ea_ambiguous_hidden_and_unrelated() {
         GameActivityState::Inactive
     );
 }
+
+#[test]
+fn foreground_miss_cache_reports_miss_grace_state_accurately() {
+    let mut cache = ForegroundMissCache::with_grace_ms(5000);
+    assert!(!cache.is_in_miss_grace());
+
+    let apex = ProcessInfo::new("r5apex_dx12.exe", Some("C:\\Apex\\r5apex_dx12.exe".into()));
+    assert_eq!(cache.update(Some(apex.clone()), 1000), Some(apex.clone()));
+    assert!(!cache.is_in_miss_grace());
+
+    // Transient None enters miss grace and preserves previous process
+    assert_eq!(cache.update(None, 2000), Some(apex.clone()));
+    assert!(cache.is_in_miss_grace());
+
+    // Still in miss grace before 5000 ms elapsed
+    assert_eq!(cache.update(None, 6999), Some(apex.clone()));
+    assert!(cache.is_in_miss_grace());
+
+    // After grace expires, cache clears and leaves miss grace
+    assert_eq!(cache.update(None, 7000), None);
+    assert!(!cache.is_in_miss_grace());
+
+    // Re-enter miss grace, then recover immediately on a new foreground window
+    assert_eq!(cache.update(Some(apex.clone()), 8000), Some(apex));
+    assert!(cache.update(None, 8100).is_some());
+    assert!(cache.is_in_miss_grace());
+    let edge = ProcessInfo::new("msedge.exe", Some("C:\\Edge\\msedge.exe".into()));
+    assert_eq!(cache.update(Some(edge.clone()), 8200), Some(edge));
+    assert!(!cache.is_in_miss_grace());
+
+    // clear() resets miss grace
+    assert!(cache.update(None, 8300).is_some());
+    assert!(cache.is_in_miss_grace());
+    cache.clear();
+    assert!(!cache.is_in_miss_grace());
+}

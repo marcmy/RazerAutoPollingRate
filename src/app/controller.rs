@@ -41,7 +41,8 @@ use crate::logging::error_log::ErrorLogger;
 use crate::platform::autostart::apply_autostart;
 use crate::platform::dialogs::show_message_box;
 use crate::process::discovery::{
-    get_foreground_process_snapshot, get_running_processes, ForegroundMissCache,
+    get_foreground_process_snapshot, get_foreground_process_snapshot_with_fallback,
+    get_running_processes, ForegroundMissCache,
 };
 use crate::process::matching::{
     rule_needs_running_processes, select_configured_polling_rate, select_target_polling_rate,
@@ -70,6 +71,20 @@ use crate::updater::version::{
 
 const UPDATE_STARTUP_DELAY: Duration = Duration::from_secs(10);
 const UPDATE_POLL_INTERVAL: Duration = Duration::from_secs(3600);
+const FOREGROUND_WATCHDOG_INTERVAL: Duration = Duration::from_millis(1000);
+const FOREGROUND_MISS_RECHECK_INTERVAL: Duration = Duration::from_millis(250);
+const FOREGROUND_SETTLE_DELAY: Duration = Duration::from_millis(150);
+
+fn foreground_key(proc_info: Option<&ProcessInfo>) -> String {
+    match proc_info {
+        Some(p) => format!(
+            "{}|{}",
+            p.normalized_name(),
+            p.normalized_path().unwrap_or_default()
+        ),
+        None => String::new(),
+    }
+}
 
 fn epoch_ms() -> i64 {
     SystemTime::now()
@@ -98,7 +113,9 @@ pub enum UpdateOperation {
 
 #[derive(Debug, Clone)]
 pub enum WorkerCommand {
-    ForegroundChanged,
+    ForegroundChanged {
+        fallback_hwnd: Option<isize>,
+    },
     RawMouse(RawMouseEvent),
     DeviceChanged,
     ToggleDetection(bool),
@@ -337,6 +354,9 @@ struct BackendEngine {
     last_rate_warning: Option<String>,
     library_config_key: String,
     foreground_cache: ForegroundMissCache,
+    last_foreground_key: Option<String>,
+    pending_fallback_hwnd: Option<isize>,
+    foreground_settle_deadline: Option<Instant>,
     diagnostic_logger: DiagnosticLogger,
     activity_tracker: Arc<Mutex<MouseActivityTracker>>,
     crazylight_cache: Arc<CrazyLightDiscoveryCache>,
@@ -422,6 +442,9 @@ impl BackendEngine {
             last_rate_warning: None,
             library_config_key: String::new(),
             foreground_cache: ForegroundMissCache::new(),
+            last_foreground_key: None,
+            pending_fallback_hwnd: None,
+            foreground_settle_deadline: None,
             activity_tracker: Arc::new(Mutex::new(MouseActivityTracker::new())),
             crazylight_cache: Arc::new(CrazyLightDiscoveryCache::new()),
             idle_policy: MouseIdlePolicy::new(0),
@@ -584,12 +607,16 @@ impl BackendEngine {
         self.runtime.queries_paused = false;
         self.last_verified_wireless_crazylight = false;
 
+        let fallback_hwnd = self.pending_fallback_hwnd.take().unwrap_or(0);
         let foreground_process = if !self.detection_enabled {
             self.foreground_cache.clear();
+            self.last_foreground_key = Some(String::new());
             None
         } else {
-            let observed = get_foreground_process_snapshot();
-            self.foreground_cache.update(observed, now_mono)
+            let observed = get_foreground_process_snapshot_with_fallback(fallback_hwnd);
+            let resolved = self.foreground_cache.update(observed, now_mono);
+            self.last_foreground_key = Some(foreground_key(resolved.as_ref()));
+            resolved
         };
 
         let needs_running = self.settings.diagnostic_logging
@@ -985,6 +1012,9 @@ impl BackendEngine {
         if idle_decision.skip_verification {
             self.last_verified_wireless_crazylight = true;
             if !self.telemetry_reader.is_due(now_epoch) {
+                if self.shared.settings_window_open.load(Ordering::Relaxed) {
+                    self.publish_runtime_to_ui();
+                }
                 return;
             }
             let battery_res = (|| -> Result<(), String> {
@@ -1866,18 +1896,38 @@ impl BackendEngine {
             deadline = Some(deadline.map_or(rem, |d| d.min(rem)));
         }
 
-        // 2. Polling / recovery schedule
+        // 2. Short post-transition settle re-check after WinEvent focus changes
+        if let Some(settle) = self.foreground_settle_deadline {
+            let rem = settle.saturating_duration_since(Instant::now());
+            deadline = Some(deadline.map_or(rem, |d| d.min(rem)));
+        }
+
+        // 3. Polling / recovery schedule
+        let foreground_mode =
+            self.detection_enabled && self.settings.detection_mode == DetectionMode::Foreground;
         let poll_wait: Option<Duration> = if !self.detection_enabled && !self.turbo_automation_used
         {
             None
         } else if self.idle_policy.is_paused() {
-            // Wireless CrazyLight idle: sleep indefinitely until OS input/focus/USB event!
-            None
+            // Wireless CrazyLight idle: keep zero USB/HID traffic, but still wake on a
+            // lightweight GetForegroundWindow() watchdog so missed focus hooks cannot strand
+            // the mouse on a stale polling rate.
+            if foreground_mode {
+                let cap = if self.foreground_cache.is_in_miss_grace() {
+                    FOREGROUND_MISS_RECHECK_INTERVAL
+                } else {
+                    FOREGROUND_WATCHDOG_INTERVAL
+                };
+                Some(cap)
+            } else {
+                None
+            }
         } else if self.last_verified_wireless_crazylight
             && !self.settings.diagnostic_logging
             && self.settings.detection_mode == DetectionMode::Foreground
         {
-            // Verified active wireless CrazyLight: sleep until exact 10s idle boundary or 60s battery due!
+            // Verified active wireless CrazyLight: wake at the earliest of idle boundary,
+            // battery due, or the lightweight zero-HID foreground watchdog.
             let now_mono = monotonic_ms(self.shared.start_instant);
             let now_epoch = epoch_ms();
             let last_input = self
@@ -1890,7 +1940,12 @@ impl BackendEngine {
                 .idle_policy
                 .remaining_until_idle_ms(last_input, now_mono);
             let until_batt = self.telemetry_reader.remaining_until_due_ms(now_epoch);
-            let ms = until_idle.min(until_batt).max(50);
+            let fg_cap_ms = if self.foreground_cache.is_in_miss_grace() {
+                FOREGROUND_MISS_RECHECK_INTERVAL.as_millis() as u64
+            } else {
+                FOREGROUND_WATCHDOG_INTERVAL.as_millis() as u64
+            };
+            let ms = until_idle.min(until_batt).min(fg_cap_ms).max(50);
             Some(Duration::from_millis(ms))
         } else {
             // Razer continuous verification (Synapse drift protection), wired CrazyLight,
@@ -1908,6 +1963,35 @@ impl BackendEngine {
         deadline
     }
 
+    fn lightweight_foreground_watchdog_needs_check(&self) -> bool {
+        if self.foreground_cache.is_in_miss_grace() {
+            return true;
+        }
+        if !self.idle_policy.is_paused() {
+            let now_mono = monotonic_ms(self.shared.start_instant);
+            let now_epoch = epoch_ms();
+            if self.telemetry_reader.is_due(now_epoch) {
+                return true;
+            }
+            let last_input = self
+                .activity_tracker
+                .lock()
+                .ok()
+                .and_then(|t| t.selected_mouse().map(|m| t.get_last_activity(Some(m))))
+                .unwrap_or(0);
+            if self
+                .idle_policy
+                .remaining_until_idle_ms(last_input, now_mono)
+                == 0
+            {
+                return true;
+            }
+        }
+        let observed = get_foreground_process_snapshot();
+        let current_key = foreground_key(observed.as_ref());
+        self.last_foreground_key.as_deref() != Some(current_key.as_str())
+    }
+
     fn run_loop(mut self) {
         // Initial startup check
         self.run_guarded_check(true);
@@ -1916,12 +2000,44 @@ impl BackendEngine {
             let wait_dur = self.compute_next_wait();
             let cmds = self.shared.worker_signal.drain_or_wait(wait_dur);
 
-            let mut need_check = cmds.is_empty(); // timeout wakeup
+            let timed_out = cmds.is_empty();
+            let mut need_check = false;
             let mut should_exit = false;
+
+            if let Some(settle) = self.foreground_settle_deadline {
+                if Instant::now() >= settle {
+                    self.foreground_settle_deadline = None;
+                    if self.lightweight_foreground_watchdog_needs_check() {
+                        need_check = true;
+                    }
+                }
+            }
+
+            if timed_out {
+                let lightweight_mode = self.idle_policy.is_paused()
+                    || (self.last_verified_wireless_crazylight
+                        && !self.settings.diagnostic_logging
+                        && self.settings.detection_mode == DetectionMode::Foreground);
+                if lightweight_mode {
+                    if self.lightweight_foreground_watchdog_needs_check() {
+                        need_check = true;
+                    }
+                } else {
+                    need_check = true;
+                }
+            }
 
             for cmd in cmds {
                 match cmd {
-                    WorkerCommand::ForegroundChanged | WorkerCommand::DeviceChanged => {
+                    WorkerCommand::ForegroundChanged { fallback_hwnd } => {
+                        if fallback_hwnd.is_some() {
+                            self.pending_fallback_hwnd = fallback_hwnd;
+                        }
+                        self.foreground_settle_deadline =
+                            Some(Instant::now() + FOREGROUND_SETTLE_DELAY);
+                        need_check = true;
+                    }
+                    WorkerCommand::DeviceChanged => {
                         need_check = true;
                     }
                     WorkerCommand::RawMouse(ev) => {
@@ -2788,8 +2904,16 @@ pub fn run_native_app() -> i32 {
 
     // Install native event-driven foreground hook on this Win32 UI thread!
     let shared_fg = Arc::clone(&shared);
-    let _fg_hook = ForegroundEventHook::install(move || {
-        shared_fg.post_worker(WorkerCommand::ForegroundChanged);
+    let _fg_hook = ForegroundEventHook::install(move |event, hwnd| {
+        let fallback_hwnd = if event
+            == windows::Win32::UI::WindowsAndMessaging::EVENT_SYSTEM_FOREGROUND
+            && hwnd != 0
+        {
+            Some(hwnd)
+        } else {
+            None
+        };
+        shared_fg.post_worker(WorkerCommand::ForegroundChanged { fallback_hwnd });
     });
 
     // Spawn backend worker thread

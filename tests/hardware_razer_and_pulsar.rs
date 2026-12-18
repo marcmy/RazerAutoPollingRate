@@ -1061,3 +1061,48 @@ fn write_validator_restores_on_success_or_error_and_refuses_restore_on_profile_d
     assert_eq!(b3.writes, vec![8000]); // second write NOT issued!
     assert!(b3.closed);
 }
+
+#[test]
+fn pulsar_read_memory_skips_foreign_read_reply_for_different_address() {
+    let hid_state = Arc::new(Mutex::new(MockHidState::new()));
+    {
+        let mut s = hid_state.lock().unwrap();
+        let path = "col05-5406".to_string();
+        s.devices.push(HidDeviceInfo {
+            vendor_id: CRAZYLIGHT_VENDOR_ID,
+            product_id: CRAZYLIGHT_WIRELESS_PID,
+            path: path.clone(),
+            interface: Some(1),
+            usage_page: 0xFF05,
+            usage: 0x01,
+            serial_number: None,
+            product_name: None,
+        });
+        s.caps.insert(
+            path,
+            HidCaps {
+                usage_page: 0xFF05,
+                usage: 0x01,
+                input_report_byte_length: 17,
+                output_report_byte_length: 17,
+                feature_report_byte_length: 0,
+            },
+        );
+        // Foreign CMD_READ_MEMORY reply for address 0x00B5 (e.g. from Bibimbap) arrives first,
+        // followed by our actual CMD_READ_MEMORY reply for address 0x0000 (4000 Hz = 0x20).
+        s.input_replies
+            .push_back(nordic_reply(CMD_READ_MEMORY, 0x00B5, 2, &[0x01, 0x54]));
+        s.input_replies
+            .push_back(nordic_reply(CMD_READ_MEMORY, 0x0000, 1, &[0x20]));
+    }
+
+    let hid = MockHidPlatform::new(Arc::clone(&hid_state));
+    let cache = Arc::new(CrazyLightDiscoveryCache::new());
+    let mut backend =
+        PulsarCrazyLightBackend::new(&hid, cache, Some(CRAZYLIGHT_WIRELESS_PID), None, true)
+            .unwrap();
+    backend.discover().unwrap();
+    backend.open().unwrap();
+    assert_eq!(backend.get_polling_rate().unwrap(), 4000);
+    backend.close();
+}

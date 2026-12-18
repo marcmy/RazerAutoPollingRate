@@ -192,6 +192,7 @@ impl<'a> PulsarCrazyLightBackend<'a> {
         &mut self,
         packet: &[u8; REPORT_SIZE],
         expected_command: u8,
+        expected_read_address: Option<u16>,
     ) -> Result<Vec<u8>, BackendError> {
         let path = self
             .selected
@@ -228,7 +229,12 @@ impl<'a> PulsarCrazyLightBackend<'a> {
                 .read_timeout(&mut buf, READ_TIMEOUT_MS)
                 .map_err(|e| BackendError::Transport(e.to_string()))?;
             buf.truncate(n);
-            if buf.len() > 1 && buf[1] == expected_command {
+            let cmd_matches = buf.len() > 1 && buf[1] == expected_command;
+            let addr_matches = match expected_read_address {
+                Some(addr) => buf.len() >= 5 && u16::from_be_bytes([buf[3], buf[4]]) == addr,
+                None => true,
+            };
+            if cmd_matches && addr_matches {
                 return Ok(buf);
             }
             if let Some(cb) = &mut self.on_diagnostic {
@@ -253,7 +259,7 @@ impl<'a> PulsarCrazyLightBackend<'a> {
     pub fn read_memory(&mut self, address: u16, length: u8) -> Result<Vec<u8>, BackendError> {
         let pkt = build_memory_read_packet(address, length)
             .map_err(|e| BackendError::Protocol(e.to_string()))?;
-        let reply = self.send_and_receive(&pkt, CMD_READ_MEMORY)?;
+        let reply = self.send_and_receive(&pkt, CMD_READ_MEMORY, Some(address))?;
         parse_memory_read_reply(&reply, address, length as usize)
             .map_err(|e| BackendError::Protocol(e.to_string()))
     }
@@ -267,7 +273,7 @@ impl<'a> PulsarCrazyLightBackend<'a> {
         }
         let pkt = build_memory_write_packet(address, data)
             .map_err(|e| BackendError::Protocol(e.to_string()))?;
-        let reply = self.send_and_receive(&pkt, CMD_WRITE_MEMORY)?;
+        let reply = self.send_and_receive(&pkt, CMD_WRITE_MEMORY, None)?;
         validate_reply(&reply, CMD_WRITE_MEMORY).map_err(|e| BackendError::Protocol(e.to_string()))
     }
 }
@@ -476,7 +482,7 @@ impl MouseBackend for PulsarCrazyLightBackend<'_> {
 
     fn get_active_profile(&mut self) -> Result<u8, BackendError> {
         let pkt = build_command_packet(CMD_GET_ACTIVE_PROFILE);
-        let reply = self.send_and_receive(&pkt, CMD_GET_ACTIVE_PROFILE)?;
+        let reply = self.send_and_receive(&pkt, CMD_GET_ACTIVE_PROFILE, None)?;
         parse_active_profile_reply(&reply).map_err(|e| BackendError::Protocol(e.to_string()))
     }
 
@@ -562,7 +568,7 @@ impl MouseBackend for PulsarCrazyLightBackend<'_> {
     fn get_battery_status(&mut self) -> Result<BatteryReply, BackendError> {
         let status_pkt = build_command_packet(CMD_GET_DEVICE_STATUS);
         let battery_id = match self
-            .send_and_receive(&status_pkt, CMD_GET_DEVICE_STATUS)
+            .send_and_receive(&status_pkt, CMD_GET_DEVICE_STATUS, None)
             .and_then(|rx| {
                 parse_device_status_reply(&rx).map_err(|e| BackendError::Protocol(e.to_string()))
             }) {
@@ -578,7 +584,7 @@ impl MouseBackend for PulsarCrazyLightBackend<'_> {
         };
 
         let batt_pkt = build_command_packet(CMD_GET_BATTERY);
-        let batt_rx = self.send_and_receive(&batt_pkt, CMD_GET_BATTERY)?;
+        let batt_rx = self.send_and_receive(&batt_pkt, CMD_GET_BATTERY, None)?;
         let mut parsed =
             parse_battery_reply(&batt_rx).map_err(|e| BackendError::Protocol(e.to_string()))?;
         parsed.battery_id = battery_id;

@@ -113,7 +113,7 @@ mod win_impl {
         CreateFileW, ReadFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
         FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
-    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
     use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -353,20 +353,21 @@ mod win_impl {
             if self.closed {
                 return Err(HidError::Message("HID input handle is closed".to_string()));
             }
+            unsafe {
+                let _ = ResetEvent(self.event);
+            }
             let mut overlapped = OVERLAPPED {
                 hEvent: self.event,
                 ..Default::default()
             };
             let mut bytes_read = 0u32;
-            let res = unsafe {
-                ReadFile(
-                    self.handle,
-                    Some(buf),
-                    Some(&mut bytes_read),
-                    Some(&mut overlapped),
-                )
-            };
+            let res = unsafe { ReadFile(self.handle, Some(buf), None, Some(&mut overlapped)) };
             if res.is_ok() {
+                unsafe {
+                    GetOverlappedResult(self.handle, &overlapped, &mut bytes_read, false).map_err(
+                        |e| HidError::Message(format!("GetOverlappedResult failed: {e}")),
+                    )?;
+                }
                 return Ok(bytes_read as usize);
             }
             let err = unsafe { GetLastError() };

@@ -44,6 +44,10 @@ impl ForegroundMissCache {
         None
     }
 
+    pub fn is_in_miss_grace(&self) -> bool {
+        self.miss_started_at.is_some()
+    }
+
     pub fn clear(&mut self) {
         self.last_process = None;
         self.miss_started_at = None;
@@ -186,22 +190,47 @@ pub fn get_process_info_by_pid(_pid: u32) -> Option<ProcessInfo> {
 }
 
 #[cfg(windows)]
-pub fn get_foreground_process_snapshot() -> Option<ProcessInfo> {
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+pub fn get_process_info_for_hwnd(hwnd: windows::Win32::Foundation::HWND) -> Option<ProcessInfo> {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
+    if hwnd.0.is_null() {
+        return None;
+    }
     unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.0.is_null() {
-            return None;
-        }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         get_process_info_by_pid(pid)
     }
 }
 
+#[cfg(windows)]
+pub fn get_foreground_process_snapshot() -> Option<ProcessInfo> {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    let hwnd = unsafe { GetForegroundWindow() };
+    get_process_info_for_hwnd(hwnd)
+}
+
 #[cfg(not(windows))]
 pub fn get_foreground_process_snapshot() -> Option<ProcessInfo> {
+    None
+}
+
+#[cfg(windows)]
+pub fn get_foreground_process_snapshot_with_fallback(fallback_hwnd: isize) -> Option<ProcessInfo> {
+    if let Some(info) = get_foreground_process_snapshot() {
+        return Some(info);
+    }
+    if fallback_hwnd != 0 {
+        return get_process_info_for_hwnd(windows::Win32::Foundation::HWND(
+            fallback_hwnd as *mut _,
+        ));
+    }
+    None
+}
+
+#[cfg(not(windows))]
+pub fn get_foreground_process_snapshot_with_fallback(_fallback_hwnd: isize) -> Option<ProcessInfo> {
     None
 }
 
