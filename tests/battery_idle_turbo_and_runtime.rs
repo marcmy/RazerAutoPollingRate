@@ -1,5 +1,12 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use razerautopollingrate::app::controller::{
+    can_use_verified_wireless_fast_path, compute_verified_wireless_wait,
+    wireless_timeout_should_check, VerifiedWirelessFastPathInput, VerifiedWirelessState,
+    WirelessWaitInput,
+};
 
 use razerautopollingrate::config::app_config::DetectionMode;
 use razerautopollingrate::config::rules::parse_process_config;
@@ -1529,4 +1536,236 @@ fn idle_policy_skips_reverification_on_short_idle_resume_but_verifies_on_long_id
         now_ms: t_long,
     });
     assert!(!r_long.pause && r_long.resumed && !r_long.skip_verification);
+}
+
+#[test]
+fn verified_wireless_fast_path_invalidates_when_switching_to_connected_razer() {
+    let mut tracker = MouseActivityTracker::new();
+    tracker.set_monitoring_ready(true);
+
+    let cl_usb = UsbDeviceSummary {
+        vendor_id: CRAZYLIGHT_VENDOR_ID,
+        product_id: CRAZYLIGHT_WIRELESS_PID,
+        serial_number: None,
+    };
+    let razer_usb = UsbDeviceSummary {
+        vendor_id: RAZER_VENDOR_ID,
+        product_id: 0x00BF,
+        serial_number: None,
+    };
+    let cl_id = classify_known_mouse(CRAZYLIGHT_VENDOR_ID, CRAZYLIGHT_WIRELESS_PID, None).unwrap();
+    let razer_id = classify_known_mouse(RAZER_VENDOR_ID, 0x00BF, None).unwrap();
+
+    // Start active on wireless CrazyLight while Razer is already plugged in
+    tracker.record_activity(cl_id.clone(), 1_000);
+    let discovery = DiscoverySummary::classify(&[cl_usb, razer_usb]);
+    let chosen = tracker.choose_preferred_mouse(&discovery).unwrap();
+    assert_eq!(chosen.backend, MouseBackendKind::Pulsar);
+    let gen_cl = tracker.selection_generation();
+    assert!(gen_cl >= 1);
+
+    let cached = VerifiedWirelessState {
+        requested_target: 125,
+        turbo_target: false,
+        selection_key: "desktop".to_string(),
+        detection_enabled: true,
+        selected_mouse: Some(cl_id.clone()),
+        selection_generation: gen_cl,
+    };
+
+    // Unchanged CrazyLight + unchanged foreground -> fast path skips USB discovery
+    assert!(can_use_verified_wireless_fast_path(
+        &VerifiedWirelessFastPathInput {
+            first_run: false,
+            force_usb_refresh: false,
+            was_verified_wireless: true,
+            was_paused: false,
+            settings_open: false,
+            display_or_session_inactive: false,
+            cached: Some(&cached),
+            current: &cached,
+            monitor_ready: true,
+            remaining_until_idle_ms: 8_000,
+            battery_polling_enabled: true,
+            battery_due: false,
+        }
+    ));
+
+    // User moves already-connected Razer mouse with identical foreground target
+    assert!(tracker.handle_raw_event(
+        &RawMouseEvent::Mouse {
+            device_path: r"\\?\HID#VID_1532&PID_00BF&MI_00#1".into(),
+            identity: Some(razer_id.clone()),
+        },
+        2_000,
+    ));
+    let gen_razer = tracker.selection_generation();
+    assert!(gen_razer > gen_cl);
+    assert_eq!(tracker.selected_mouse(), Some(&razer_id));
+
+    let current_after_switch = VerifiedWirelessState {
+        requested_target: 125,
+        turbo_target: false,
+        selection_key: "desktop".to_string(),
+        detection_enabled: true,
+        selected_mouse: tracker.selected_mouse().cloned(),
+        selection_generation: gen_razer,
+    };
+    assert!(!can_use_verified_wireless_fast_path(
+        &VerifiedWirelessFastPathInput {
+            first_run: false,
+            force_usb_refresh: false,
+            was_verified_wireless: true,
+            was_paused: false,
+            settings_open: false,
+            display_or_session_inactive: false,
+            cached: Some(&cached),
+            current: &current_after_switch,
+            monitor_ready: true,
+            remaining_until_idle_ms: 9_000,
+            battery_polling_enabled: true,
+            battery_due: false,
+        }
+    ));
+
+    // Even switching back to CrazyLight before a check bumps selection_generation and invalidates
+    tracker.record_activity(cl_id.clone(), 2_500);
+    let gen_back = tracker.selection_generation();
+    assert!(gen_back > gen_razer);
+    let current_back = VerifiedWirelessState {
+        requested_target: 125,
+        turbo_target: false,
+        selection_key: "desktop".to_string(),
+        detection_enabled: true,
+        selected_mouse: tracker.selected_mouse().cloned(),
+        selection_generation: gen_back,
+    };
+    assert!(!can_use_verified_wireless_fast_path(
+        &VerifiedWirelessFastPathInput {
+            first_run: false,
+            force_usb_refresh: false,
+            was_verified_wireless: true,
+            was_paused: false,
+            settings_open: false,
+            display_or_session_inactive: false,
+            cached: Some(&cached),
+            current: &current_back,
+            monitor_ready: true,
+            remaining_until_idle_ms: 9_500,
+            battery_polling_enabled: true,
+            battery_due: false,
+        }
+    ));
+}
+
+#[test]
+fn unavailable_raw_input_monitor_never_causes_50ms_discovery_spin_after_idle_deadline() {
+    let policy = MouseIdlePolicy::new(0);
+    let now_ms = MOUSE_IDLE_MS + 60_000;
+    let remaining_idle = policy.remaining_until_idle_ms(0, now_ms);
+    assert_eq!(remaining_idle, 0);
+
+    let cl_id = classify_known_mouse(CRAZYLIGHT_VENDOR_ID, CRAZYLIGHT_WIRELESS_PID, None).unwrap();
+    let state = VerifiedWirelessState {
+        requested_target: 125,
+        turbo_target: false,
+        selection_key: "desktop".to_string(),
+        detection_enabled: true,
+        selected_mouse: Some(cl_id),
+        selection_generation: 1,
+    };
+
+    let batt_ms = WIRELESS_BACKGROUND_BATTERY_REFRESH_MS as u64;
+
+    // Raw Input registration failed (`monitor_ready == false`), battery polling enabled (5 min)
+    let wait_with_batt = WirelessWaitInput {
+        monitor_ready: false,
+        remaining_until_idle_ms: remaining_idle,
+        battery_polling_enabled: true,
+        remaining_until_battery_ms: batt_ms,
+        in_miss_grace: false,
+    };
+    assert_eq!(
+        compute_verified_wireless_wait(&wait_with_batt),
+        Some(Duration::from_millis(batt_ms))
+    );
+    assert!(!wireless_timeout_should_check(&wait_with_batt));
+    assert!(can_use_verified_wireless_fast_path(
+        &VerifiedWirelessFastPathInput {
+            first_run: false,
+            force_usb_refresh: false,
+            was_verified_wireless: true,
+            was_paused: false,
+            settings_open: false,
+            display_or_session_inactive: false,
+            cached: Some(&state),
+            current: &state,
+            monitor_ready: false,
+            remaining_until_idle_ms: remaining_idle,
+            battery_polling_enabled: true,
+            battery_due: false,
+        }
+    ));
+
+    // Raw Input unavailable AND background battery polling disabled -> pure infinite wait
+    let wait_no_batt = WirelessWaitInput {
+        monitor_ready: false,
+        remaining_until_idle_ms: remaining_idle,
+        battery_polling_enabled: false,
+        remaining_until_battery_ms: 0,
+        in_miss_grace: false,
+    };
+    assert_eq!(compute_verified_wireless_wait(&wait_no_batt), None);
+    assert!(!wireless_timeout_should_check(&wait_no_batt));
+
+    // When Raw Input IS ready, expired idle deadline properly triggers idle-pause entry
+    let wait_ready = WirelessWaitInput {
+        monitor_ready: true,
+        remaining_until_idle_ms: remaining_idle,
+        battery_polling_enabled: true,
+        remaining_until_battery_ms: batt_ms,
+        in_miss_grace: false,
+    };
+    assert!(wireless_timeout_should_check(&wait_ready));
+    assert!(!can_use_verified_wireless_fast_path(
+        &VerifiedWirelessFastPathInput {
+            first_run: false,
+            force_usb_refresh: false,
+            was_verified_wireless: true,
+            was_paused: false,
+            settings_open: false,
+            display_or_session_inactive: false,
+            cached: Some(&state),
+            current: &state,
+            monitor_ready: true,
+            remaining_until_idle_ms: remaining_idle,
+            battery_polling_enabled: true,
+            battery_due: false,
+        }
+    ));
+}
+
+#[cfg(windows)]
+#[test]
+fn raw_input_aligned_buffer_satisfies_alignment_on_stack_and_heap_paths() {
+    use razerautopollingrate::hardware::raw_input::AlignedRawInputBuffer;
+    use windows::Win32::UI::Input::RAWINPUT;
+
+    let align = std::mem::align_of::<RAWINPUT>();
+    let size = std::mem::size_of::<RAWINPUT>();
+    assert!(align >= 4);
+
+    let mut buf = AlignedRawInputBuffer::new();
+    // Stack path performs zero heap allocations and is properly aligned for RAWINPUT.
+    assert_eq!(buf.heap_capacity_bytes(), 0);
+    assert_eq!((buf.stack_ptr() as usize) % align, 0);
+    let (_, stack_bytes) = buf.stack_mut_bytes();
+    assert!(stack_bytes as usize >= size);
+
+    // Heap fallback handles odd sizes larger than stack capacity while preserving RAWINPUT alignment.
+    let odd_req = stack_bytes as usize + 37;
+    let (_, heap_bytes) = buf.ensure_heap_bytes(odd_req);
+    assert!(heap_bytes as usize >= odd_req);
+    assert!(buf.heap_capacity_bytes() >= odd_req);
+    assert_eq!((buf.heap_ptr() as usize) % align, 0);
 }

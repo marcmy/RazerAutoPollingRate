@@ -26,7 +26,7 @@ use crate::games::libraries::{
     GameLibrary, RealLibraryFs,
 };
 use crate::hardware::activity::MouseActivityTracker;
-use crate::hardware::devices::{ConnectionKind, CRAZYLIGHT_WIRELESS_PID};
+use crate::hardware::devices::{ConnectionKind, MouseIdentity, CRAZYLIGHT_WIRELESS_PID};
 use crate::hardware::idle::{IdleCheckInput, MouseIdlePolicy};
 use crate::hardware::pulsar_backend::{CrazyLightDiscoveryCache, PulsarCrazyLightBackend};
 use crate::hardware::raw_input::{RawMouseEvent, RawMouseFilter};
@@ -80,6 +80,113 @@ const UPDATE_STARTUP_DELAY: Duration = Duration::from_secs(10);
 const UPDATE_POLL_INTERVAL: Duration = Duration::from_secs(3600);
 const FOREGROUND_MISS_RECHECK_INTERVAL: Duration = Duration::from_millis(250);
 const FOREGROUND_SETTLE_DELAY: Duration = Duration::from_millis(150);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedWirelessState {
+    pub requested_target: u32,
+    pub turbo_target: bool,
+    pub selection_key: String,
+    pub detection_enabled: bool,
+    pub selected_mouse: Option<MouseIdentity>,
+    pub selection_generation: u64,
+}
+
+impl VerifiedWirelessState {
+    pub fn matches(&self, other: &Self) -> bool {
+        let same_mouse = match (&self.selected_mouse, &other.selected_mouse) {
+            (Some(a), Some(b)) => a.same_known_mouse(b),
+            (None, None) => true,
+            _ => false,
+        };
+        self.requested_target == other.requested_target
+            && self.turbo_target == other.turbo_target
+            && self.selection_key == other.selection_key
+            && self.detection_enabled == other.detection_enabled
+            && self.selection_generation == other.selection_generation
+            && same_mouse
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WirelessWaitInput {
+    pub monitor_ready: bool,
+    pub remaining_until_idle_ms: u64,
+    pub battery_polling_enabled: bool,
+    pub remaining_until_battery_ms: u64,
+    pub in_miss_grace: bool,
+}
+
+/// Computes the next wait duration for a verified active wireless CrazyLight in pure
+/// foreground mode. When Raw Input monitoring is unavailable (`monitor_ready == false`),
+/// idle-pause tracking is disabled so an expired idle deadline never causes a 50 ms spin loop.
+pub fn compute_verified_wireless_wait(input: &WirelessWaitInput) -> Option<Duration> {
+    let until_idle = input.monitor_ready.then_some(input.remaining_until_idle_ms);
+    let until_batt = input
+        .battery_polling_enabled
+        .then_some(input.remaining_until_battery_ms);
+    let mut next_ms = match (until_idle, until_batt) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    if input.in_miss_grace {
+        let grace_ms = FOREGROUND_MISS_RECHECK_INTERVAL.as_millis() as u64;
+        next_ms = Some(next_ms.map_or(grace_ms, |m| m.min(grace_ms)));
+    }
+    next_ms.map(|ms| Duration::from_millis(ms.max(50)))
+}
+
+/// Returns true when a timeout wake for a verified wireless CrazyLight actually requires
+/// running a polling check (miss grace, due battery read, or due idle-pause with ready monitor).
+pub fn wireless_timeout_should_check(input: &WirelessWaitInput) -> bool {
+    if input.in_miss_grace {
+        return true;
+    }
+    if input.battery_polling_enabled && input.remaining_until_battery_ms == 0 {
+        return true;
+    }
+    input.monitor_ready && input.remaining_until_idle_ms == 0
+}
+
+pub struct VerifiedWirelessFastPathInput<'a> {
+    pub first_run: bool,
+    pub force_usb_refresh: bool,
+    pub was_verified_wireless: bool,
+    pub was_paused: bool,
+    pub settings_open: bool,
+    pub display_or_session_inactive: bool,
+    pub cached: Option<&'a VerifiedWirelessState>,
+    pub current: &'a VerifiedWirelessState,
+    pub monitor_ready: bool,
+    pub remaining_until_idle_ms: u64,
+    pub battery_polling_enabled: bool,
+    pub battery_due: bool,
+}
+
+/// Returns true when `check_polling_rate` can skip USB discovery and HID I/O safely.
+/// Any change in selected mouse identity or selection generation invalidates the fast path.
+pub fn can_use_verified_wireless_fast_path(input: &VerifiedWirelessFastPathInput<'_>) -> bool {
+    if input.first_run
+        || input.force_usb_refresh
+        || !input.was_verified_wireless
+        || input.settings_open
+    {
+        return false;
+    }
+    let Some(cached) = input.cached else {
+        return false;
+    };
+    if !cached.matches(input.current) {
+        return false;
+    }
+    if input.display_or_session_inactive {
+        return true;
+    }
+    let idle_due = input.monitor_ready && input.remaining_until_idle_ms == 0;
+    let batt_due = input.battery_polling_enabled && input.battery_due;
+    (input.was_paused && idle_due) || (!input.was_paused && !idle_due && !batt_due)
+}
 
 fn foreground_key(proc_info: Option<&ProcessInfo>) -> String {
     match proc_info {
@@ -367,7 +474,7 @@ struct BackendEngine {
     session_locked: bool,
     display_off: bool,
     force_usb_refresh: bool,
-    verified_wireless_state: Option<(u32, bool, String, bool)>,
+    verified_wireless_state: Option<VerifiedWirelessState>,
     last_active_profile: Option<u8>,
     detection_enabled: bool,
     turbo_automation_used: bool,
@@ -981,47 +1088,58 @@ impl BackendEngine {
             selection.turbo_mode_ambiguous,
         ])
         .to_string();
-        let state_key = (
+        let (pre_selected_mouse, pre_selection_gen, pre_last_input, pre_monitor_ready) = self
+            .activity_tracker
+            .lock()
+            .ok()
+            .map(|t| {
+                let sel = t.selected_mouse().cloned();
+                let last = sel
+                    .as_ref()
+                    .map(|m| t.get_last_activity(Some(m)))
+                    .unwrap_or(0);
+                (sel, t.selection_generation(), last, t.is_monitoring_ready())
+            })
+            .unwrap_or((None, 0, 0, false));
+        let pre_state_key = VerifiedWirelessState {
             requested_target,
             turbo_target,
-            selection_key.clone(),
-            self.detection_enabled,
-        );
+            selection_key: selection_key.clone(),
+            detection_enabled: self.detection_enabled,
+            selected_mouse: pre_selected_mouse,
+            selection_generation: pre_selection_gen,
+        };
 
         let settings_open = self.shared.settings_window_open.load(Ordering::Relaxed);
         let wireless_batt_interval = self.wireless_battery_interval_ms();
-        if !first_run
-            && !self.force_usb_refresh
-            && was_verified_wireless
-            && !settings_open
-            && self.verified_wireless_state.as_ref() == Some(&state_key)
-        {
-            if display_or_session_inactive {
-                self.last_verified_wireless_crazylight = true;
-                self.runtime.queries_paused = true;
-                self.sync_shared_wake_flags();
-                return;
-            }
-            let last_input = self
-                .activity_tracker
-                .lock()
-                .ok()
-                .and_then(|t| t.selected_mouse().map(|m| t.get_last_activity(Some(m))))
-                .unwrap_or(0);
-            let idle_due = self
-                .idle_policy
-                .remaining_until_idle_ms(last_input, now_mono)
-                == 0;
-            let batt_due = self.wireless_battery_polling_enabled()
-                && self
-                    .telemetry_reader
-                    .is_due_with_interval(now_epoch, wireless_batt_interval);
-            if (was_paused && idle_due) || (!was_paused && !idle_due && !batt_due) {
-                self.last_verified_wireless_crazylight = true;
-                self.runtime.queries_paused = was_paused;
-                self.sync_shared_wake_flags();
-                return;
-            }
+        let pre_remaining_idle = self
+            .idle_policy
+            .remaining_until_idle_ms(pre_last_input, now_mono);
+        let pre_batt_due = self
+            .telemetry_reader
+            .is_due_with_interval(now_epoch, wireless_batt_interval);
+        if can_use_verified_wireless_fast_path(&VerifiedWirelessFastPathInput {
+            first_run,
+            force_usb_refresh: self.force_usb_refresh,
+            was_verified_wireless,
+            was_paused,
+            settings_open,
+            display_or_session_inactive,
+            cached: self.verified_wireless_state.as_ref(),
+            current: &pre_state_key,
+            monitor_ready: pre_monitor_ready,
+            remaining_until_idle_ms: pre_remaining_idle,
+            battery_polling_enabled: self.wireless_battery_polling_enabled(),
+            battery_due: pre_batt_due,
+        }) {
+            self.last_verified_wireless_crazylight = true;
+            self.runtime.queries_paused = if display_or_session_inactive {
+                true
+            } else {
+                was_paused
+            };
+            self.sync_shared_wake_flags();
+            return;
         }
         self.force_usb_refresh = false;
 
@@ -1082,7 +1200,7 @@ impl BackendEngine {
             return;
         }
 
-        let (conn_gen, last_input, monitor_ready) = self
+        let (conn_gen, last_input, monitor_ready, post_selection_gen) = self
             .activity_tracker
             .lock()
             .map(|t| {
@@ -1090,9 +1208,19 @@ impl BackendEngine {
                     t.get_connection_generation(),
                     t.get_last_activity(Some(&selection_res.selected_mouse)),
                     t.is_monitoring_ready(),
+                    t.selection_generation(),
                 )
             })
-            .unwrap_or((0, 0, false));
+            .unwrap_or((0, 0, false, 0));
+
+        let post_state_key = VerifiedWirelessState {
+            requested_target,
+            turbo_target,
+            selection_key: selection_key.clone(),
+            detection_enabled: self.detection_enabled,
+            selected_mouse: Some(selection_res.selected_mouse.clone()),
+            selection_generation: post_selection_gen,
+        };
 
         let full_conn_token = selection_res
             .connection_token
@@ -1112,6 +1240,9 @@ impl BackendEngine {
         });
 
         let is_wireless_cl = selection_res.selected_mouse.product_id == CRAZYLIGHT_WIRELESS_PID;
+        if !is_wireless_cl {
+            self.verified_wireless_state = None;
+        }
         let wireless_batt_enabled = self.wireless_battery_polling_enabled();
         let should_read_battery =
             !display_or_session_inactive && (!is_wireless_cl || wireless_batt_enabled);
@@ -1123,7 +1254,7 @@ impl BackendEngine {
 
         if idle_decision.pause {
             self.last_verified_wireless_crazylight = true;
-            self.verified_wireless_state = Some(state_key);
+            self.verified_wireless_state = Some(post_state_key);
             self.runtime.queries_paused = true;
             let cached_rate = self.runtime.current_rate;
             let active =
@@ -1163,7 +1294,7 @@ impl BackendEngine {
 
         if idle_decision.skip_verification {
             self.last_verified_wireless_crazylight = true;
-            self.verified_wireless_state = Some(state_key);
+            self.verified_wireless_state = Some(post_state_key);
             if idle_decision.resumed {
                 let mut m = Map::new();
                 m.insert("requestedTarget".into(), Value::from(requested_target));
@@ -1455,7 +1586,9 @@ impl BackendEngine {
                 self.idle_policy.mark_verified(idle_decision.signature);
                 if selection_res.selected_mouse.product_id == CRAZYLIGHT_WIRELESS_PID {
                     self.last_verified_wireless_crazylight = true;
-                    self.verified_wireless_state = Some(state_key);
+                    self.verified_wireless_state = Some(post_state_key);
+                } else {
+                    self.verified_wireless_state = None;
                 }
             }
 
@@ -2157,31 +2290,37 @@ impl BackendEngine {
             }
         } else if self.last_verified_wireless_crazylight && !needs_running_poll {
             // Verified active wireless CrazyLight in pure foreground mode: sleep until the
-            // earliest of idle-pause boundary (10s after last input) or relaxed battery refresh.
+            // earliest of idle-pause boundary (10s after last input, when Raw Input monitoring
+            // is ready) or relaxed battery refresh.
             let now_mono = monotonic_ms(self.shared.start_instant);
             let now_epoch = epoch_ms();
-            let last_input = self
+            let (monitor_ready, last_input) = self
                 .activity_tracker
                 .lock()
                 .ok()
-                .and_then(|t| t.selected_mouse().map(|m| t.get_last_activity(Some(m))))
-                .unwrap_or(0);
-            let until_idle = self
+                .map(|t| {
+                    let last = t
+                        .selected_mouse()
+                        .map(|m| t.get_last_activity(Some(m)))
+                        .unwrap_or(0);
+                    (t.is_monitoring_ready(), last)
+                })
+                .unwrap_or((false, 0));
+            let remaining_until_idle_ms = self
                 .idle_policy
                 .remaining_until_idle_ms(last_input, now_mono);
-            let until_batt = if self.wireless_battery_polling_enabled() {
+            let remaining_until_battery_ms =
                 self.telemetry_reader.remaining_until_due_ms_with_interval(
                     now_epoch,
                     self.wireless_battery_interval_ms(),
-                )
-            } else {
-                u64::MAX
-            };
-            let mut ms = until_idle.min(until_batt).max(50);
-            if self.foreground_cache.is_in_miss_grace() {
-                ms = ms.min(FOREGROUND_MISS_RECHECK_INTERVAL.as_millis() as u64);
-            }
-            Some(Duration::from_millis(ms))
+                );
+            compute_verified_wireless_wait(&WirelessWaitInput {
+                monitor_ready,
+                remaining_until_idle_ms,
+                battery_polling_enabled: self.wireless_battery_polling_enabled(),
+                remaining_until_battery_ms,
+                in_miss_grace: self.foreground_cache.is_in_miss_grace(),
+            })
         } else {
             // Razer continuous verification (Synapse drift protection), wired CrazyLight,
             // running-process mode, diagnostic logging, or error recovery.
@@ -2207,30 +2346,36 @@ impl BackendEngine {
     }
 
     fn wireless_timeout_needs_check(&self) -> bool {
-        if self.foreground_cache.is_in_miss_grace() {
-            return true;
-        }
         if self.session_locked || self.display_off || self.idle_policy.is_paused() {
-            return false;
+            return self.foreground_cache.is_in_miss_grace()
+                && !(self.session_locked || self.display_off);
         }
         let now_mono = monotonic_ms(self.shared.start_instant);
         let now_epoch = epoch_ms();
-        if self.wireless_battery_polling_enabled()
-            && self
-                .telemetry_reader
-                .is_due_with_interval(now_epoch, self.wireless_battery_interval_ms())
-        {
-            return true;
-        }
-        let last_input = self
+        let (monitor_ready, last_input) = self
             .activity_tracker
             .lock()
             .ok()
-            .and_then(|t| t.selected_mouse().map(|m| t.get_last_activity(Some(m))))
-            .unwrap_or(0);
-        self.idle_policy
-            .remaining_until_idle_ms(last_input, now_mono)
-            == 0
+            .map(|t| {
+                let last = t
+                    .selected_mouse()
+                    .map(|m| t.get_last_activity(Some(m)))
+                    .unwrap_or(0);
+                (t.is_monitoring_ready(), last)
+            })
+            .unwrap_or((false, 0));
+        wireless_timeout_should_check(&WirelessWaitInput {
+            monitor_ready,
+            remaining_until_idle_ms: self
+                .idle_policy
+                .remaining_until_idle_ms(last_input, now_mono),
+            battery_polling_enabled: self.wireless_battery_polling_enabled(),
+            remaining_until_battery_ms: self.telemetry_reader.remaining_until_due_ms_with_interval(
+                now_epoch,
+                self.wireless_battery_interval_ms(),
+            ),
+            in_miss_grace: self.foreground_cache.is_in_miss_grace(),
+        })
     }
 
     fn run_loop(mut self) {
@@ -2323,8 +2468,19 @@ impl BackendEngine {
                         need_check = true;
                     }
                     WorkerCommand::RawMouse(ev) => match ev {
-                        RawMouseEvent::Mouse { .. } => {
+                        RawMouseEvent::Mouse { identity, .. } => {
                             // Activity timestamp was already recorded on the UI thread before waking us.
+                            if let Some(id) = identity {
+                                if self
+                                    .verified_wireless_state
+                                    .as_ref()
+                                    .and_then(|s| s.selected_mouse.as_ref())
+                                    .is_some_and(|cached| !cached.same_known_mouse(&id))
+                                {
+                                    self.force_usb_refresh = true;
+                                    self.verified_wireless_state = None;
+                                }
+                            }
                             need_check = true;
                         }
                         RawMouseEvent::DeviceChange => {
@@ -3011,7 +3167,7 @@ pub fn run_native_app() -> i32 {
                     let ev = handle_wm_input(lparam, &mut st.raw_filter, now_ms)?;
                     let (raw_triggered, mouse_changed, was_suppressed) =
                         if let Ok(mut tracker) = st.shared.activity_tracker.lock() {
-                            let prev_selected = tracker.selected_mouse().cloned();
+                            let prev_gen = tracker.selection_generation();
                             let was_suppressed = match &ev {
                                 RawMouseEvent::Mouse {
                                     identity: Some(id), ..
@@ -3019,7 +3175,7 @@ pub fn run_native_app() -> i32 {
                                 _ => false,
                             };
                             let triggered = tracker.handle_raw_event(&ev, now_ms);
-                            let changed = tracker.selected_mouse() != prev_selected.as_ref();
+                            let changed = tracker.selection_generation() != prev_gen;
                             (triggered, changed, was_suppressed)
                         } else {
                             (false, false, false)

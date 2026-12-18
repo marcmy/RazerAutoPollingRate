@@ -199,6 +199,61 @@ impl RawMouseFilter {
     }
 }
 
+/// Properly aligned storage for Win32 `GetRawInputData` (`RAWINPUT`) on both the
+/// zero-allocation stack fast path and the heap fallback path.
+#[cfg(windows)]
+pub struct AlignedRawInputBuffer {
+    stack: [std::mem::MaybeUninit<windows::Win32::UI::Input::RAWINPUT>; 2],
+    heap: Vec<std::mem::MaybeUninit<windows::Win32::UI::Input::RAWINPUT>>,
+}
+
+#[cfg(windows)]
+impl Default for AlignedRawInputBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(windows)]
+impl AlignedRawInputBuffer {
+    pub fn new() -> Self {
+        Self {
+            stack: [std::mem::MaybeUninit::zeroed(); 2],
+            heap: Vec::new(),
+        }
+    }
+
+    pub fn stack_mut_bytes(&mut self) -> (*mut std::ffi::c_void, u32) {
+        (
+            self.stack.as_mut_ptr() as *mut std::ffi::c_void,
+            std::mem::size_of_val(&self.stack) as u32,
+        )
+    }
+
+    pub fn stack_ptr(&self) -> *const windows::Win32::UI::Input::RAWINPUT {
+        self.stack.as_ptr() as *const windows::Win32::UI::Input::RAWINPUT
+    }
+
+    pub fn ensure_heap_bytes(&mut self, byte_len: usize) -> (*mut std::ffi::c_void, u32) {
+        let elem_size = std::mem::size_of::<windows::Win32::UI::Input::RAWINPUT>();
+        let elem_count = byte_len.div_ceil(elem_size).max(1);
+        self.heap
+            .resize(elem_count, std::mem::MaybeUninit::zeroed());
+        (
+            self.heap.as_mut_ptr() as *mut std::ffi::c_void,
+            (elem_count * elem_size) as u32,
+        )
+    }
+
+    pub fn heap_ptr(&self) -> *const windows::Win32::UI::Input::RAWINPUT {
+        self.heap.as_ptr() as *const windows::Win32::UI::Input::RAWINPUT
+    }
+
+    pub fn heap_capacity_bytes(&self) -> usize {
+        self.heap.capacity() * std::mem::size_of::<windows::Win32::UI::Input::RAWINPUT>()
+    }
+}
+
 /// Parses a `WM_INPUT` `LPARAM` directly inside a Win32 window procedure and feeds `filter`.
 #[cfg(windows)]
 pub fn handle_wm_input(
@@ -217,20 +272,13 @@ pub fn handle_wm_input(
         + std::mem::size_of::<windows::Win32::UI::Input::RAWMOUSE>();
 
     unsafe {
-        // Fast path: stack buffer handles standard 40/48-byte RAWMOUSE packets in 1 syscall
-        // with zero heap allocations at 4000–8000 Hz.
-        let mut stack_buf = [0u8; 64];
-        let mut size = stack_buf.len() as u32;
-        let mut heap_buf: Vec<u8> = Vec::new();
-        let copied = GetRawInputData(
-            hraw,
-            RID_INPUT,
-            Some(stack_buf.as_mut_ptr() as *mut _),
-            &mut size,
-            header_size,
-        );
+        // Fast path: aligned stack buffer handles standard 40/48-byte RAWMOUSE packets in
+        // 1 syscall with zero heap allocations at 4000–8000 Hz.
+        let mut raw_buf = AlignedRawInputBuffer::new();
+        let (stack_ptr_mut, mut size) = raw_buf.stack_mut_bytes();
+        let copied = GetRawInputData(hraw, RID_INPUT, Some(stack_ptr_mut), &mut size, header_size);
         let raw_ptr: *const RAWINPUT = if copied != u32::MAX && (copied as usize) >= min_size {
-            stack_buf.as_ptr() as *const RAWINPUT
+            raw_buf.stack_ptr()
         } else {
             let mut req_size = 0u32;
             if GetRawInputData(hraw, RID_INPUT, None, &mut req_size, header_size) == u32::MAX
@@ -238,18 +286,18 @@ pub fn handle_wm_input(
             {
                 return None;
             }
-            heap_buf.resize(req_size as usize, 0);
+            let (heap_ptr_mut, mut heap_bytes) = raw_buf.ensure_heap_bytes(req_size as usize);
             let copied2 = GetRawInputData(
                 hraw,
                 RID_INPUT,
-                Some(heap_buf.as_mut_ptr() as *mut _),
-                &mut req_size,
+                Some(heap_ptr_mut),
+                &mut heap_bytes,
                 header_size,
             );
             if copied2 == u32::MAX || (copied2 as usize) < min_size {
                 return None;
             }
-            heap_buf.as_ptr() as *const RAWINPUT
+            raw_buf.heap_ptr()
         };
 
         let raw = &*raw_ptr;
