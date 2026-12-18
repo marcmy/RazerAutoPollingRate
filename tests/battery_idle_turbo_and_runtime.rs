@@ -10,7 +10,9 @@ use razerautopollingrate::hardware::devices::{
     RAZER_VENDOR_ID,
 };
 use razerautopollingrate::hardware::discovery::DiscoverySummary;
-use razerautopollingrate::hardware::idle::{IdleCheckInput, MouseIdlePolicy, MOUSE_IDLE_MS};
+use razerautopollingrate::hardware::idle::{
+    IdleCheckInput, MouseIdlePolicy, MOUSE_IDLE_MS, SHORT_IDLE_REVERIFY_MS,
+};
 use razerautopollingrate::hardware::presentation::{
     MouseStatusNormalizer, NO_SUPPORTED_MOUSE_FOUND,
 };
@@ -1359,4 +1361,172 @@ fn raw_mouse_filter_process_packet_with_identity_and_cache_clear() {
         })
     ));
     filter.clear_device_cache();
+}
+
+#[test]
+fn idle_policy_skips_reverification_on_short_idle_resume_but_verifies_on_long_idle_or_change() {
+    let cl = MouseIdentity {
+        backend: MouseBackendKind::Pulsar,
+        vendor_id: CRAZYLIGHT_VENDOR_ID,
+        product_id: CRAZYLIGHT_WIRELESS_PID,
+        serial_number: Some("S1".into()),
+    };
+    let mut policy = MouseIdlePolicy::new(1000);
+
+    // Initial verify
+    let d0 = policy.decide(&IdleCheckInput {
+        mouse: Some(&cl),
+        connection_token: Some("receiver:1"),
+        last_input_ms: 1000,
+        monitor_ready: true,
+        target_rate: 125,
+        turbo_target: false,
+        enabled: true,
+        selection_key: "desktop",
+        now_ms: 1000,
+    });
+    assert!(!d0.pause && !d0.skip_verification);
+    policy.mark_verified(d0.signature);
+
+    // Pause after 10s idle
+    let p1 = policy.decide(&IdleCheckInput {
+        mouse: Some(&cl),
+        connection_token: Some("receiver:1"),
+        last_input_ms: 1000,
+        monitor_ready: true,
+        target_rate: 125,
+        turbo_target: false,
+        enabled: true,
+        selection_key: "desktop",
+        now_ms: 1000 + MOUSE_IDLE_MS,
+    });
+    assert!(p1.pause && p1.entered_idle);
+
+    // Resume after 30s (short idle < 10 min) with nothing changed -> skip RF re-verification!
+    let t_short = 1000 + MOUSE_IDLE_MS + 30_000;
+    let r_short = policy.decide(&IdleCheckInput {
+        mouse: Some(&cl),
+        connection_token: Some("receiver:1"),
+        last_input_ms: t_short,
+        monitor_ready: true,
+        target_rate: 125,
+        turbo_target: false,
+        enabled: true,
+        selection_key: "desktop",
+        now_ms: t_short,
+    });
+    assert!(!r_short.pause && r_short.resumed && r_short.skip_verification);
+
+    // Pause again, then resume at SHORT_IDLE_REVERIFY_MS - 1 -> still skips re-verification
+    let p2_t = t_short + MOUSE_IDLE_MS;
+    let p2 = policy.decide(&IdleCheckInput {
+        mouse: Some(&cl),
+        connection_token: Some("receiver:1"),
+        last_input_ms: t_short,
+        monitor_ready: true,
+        target_rate: 125,
+        turbo_target: false,
+        enabled: true,
+        selection_key: "desktop",
+        now_ms: p2_t,
+    });
+    assert!(p2.pause && p2.entered_idle);
+    let t_just_under = p2_t + SHORT_IDLE_REVERIFY_MS - 1;
+    let r_under = policy.decide(&IdleCheckInput {
+        mouse: Some(&cl),
+        connection_token: Some("receiver:1"),
+        last_input_ms: t_just_under,
+        monitor_ready: true,
+        target_rate: 125,
+        turbo_target: false,
+        enabled: true,
+        selection_key: "desktop",
+        now_ms: t_just_under,
+    });
+    assert!(!r_under.pause && r_under.resumed && r_under.skip_verification);
+
+    // Pause again, then reconnect (connection_token changes) after 30s -> must verify!
+    let p3_t = t_just_under + MOUSE_IDLE_MS;
+    let p3 = policy.decide(&IdleCheckInput {
+        mouse: Some(&cl),
+        connection_token: Some("receiver:1"),
+        last_input_ms: t_just_under,
+        monitor_ready: true,
+        target_rate: 125,
+        turbo_target: false,
+        enabled: true,
+        selection_key: "desktop",
+        now_ms: p3_t,
+    });
+    assert!(p3.pause);
+    let r_reconn = policy.decide(&IdleCheckInput {
+        mouse: Some(&cl),
+        connection_token: Some("receiver:2"),
+        last_input_ms: p3_t + 30_000,
+        monitor_ready: true,
+        target_rate: 125,
+        turbo_target: false,
+        enabled: true,
+        selection_key: "desktop",
+        now_ms: p3_t + 30_000,
+    });
+    assert!(!r_reconn.pause && r_reconn.resumed && !r_reconn.skip_verification);
+    policy.mark_verified(r_reconn.signature);
+
+    // Pause again, then reset() (system resume / profile change / HID error) -> must verify!
+    let p4_t = p3_t + 30_000 + MOUSE_IDLE_MS;
+    let p4 = policy.decide(&IdleCheckInput {
+        mouse: Some(&cl),
+        connection_token: Some("receiver:2"),
+        last_input_ms: p3_t + 30_000,
+        monitor_ready: true,
+        target_rate: 125,
+        turbo_target: false,
+        enabled: true,
+        selection_key: "desktop",
+        now_ms: p4_t,
+    });
+    assert!(p4.pause);
+    policy.reset();
+    let r_reset = policy.decide(&IdleCheckInput {
+        mouse: Some(&cl),
+        connection_token: Some("receiver:2"),
+        last_input_ms: p4_t + 5_000,
+        monitor_ready: true,
+        target_rate: 125,
+        turbo_target: false,
+        enabled: true,
+        selection_key: "desktop",
+        now_ms: p4_t + 5_000,
+    });
+    assert!(!r_reset.pause && !r_reset.skip_verification);
+    policy.mark_verified(r_reset.signature);
+
+    // Long idle (>= SHORT_IDLE_REVERIFY_MS) -> safety verification runs once on resume
+    let p5_t = p4_t + 5_000 + MOUSE_IDLE_MS;
+    let p5 = policy.decide(&IdleCheckInput {
+        mouse: Some(&cl),
+        connection_token: Some("receiver:2"),
+        last_input_ms: p4_t + 5_000,
+        monitor_ready: true,
+        target_rate: 125,
+        turbo_target: false,
+        enabled: true,
+        selection_key: "desktop",
+        now_ms: p5_t,
+    });
+    assert!(p5.pause);
+    let t_long = p5_t + SHORT_IDLE_REVERIFY_MS;
+    let r_long = policy.decide(&IdleCheckInput {
+        mouse: Some(&cl),
+        connection_token: Some("receiver:2"),
+        last_input_ms: t_long,
+        monitor_ready: true,
+        target_rate: 125,
+        turbo_target: false,
+        enabled: true,
+        selection_key: "desktop",
+        now_ms: t_long,
+    });
+    assert!(!r_long.pause && r_long.resumed && !r_long.skip_verification);
 }

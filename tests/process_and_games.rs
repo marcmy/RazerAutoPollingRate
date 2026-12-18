@@ -12,8 +12,8 @@ use razerautopollingrate::games::libraries::{
     scan_library_games, DirEntryInfo, DiscoveryEnv, GameLibrary, LibraryFs, DEFAULT_MAX_DEPTH,
 };
 use razerautopollingrate::process::discovery::{
-    get_process_info_by_pid, get_running_processes, parse_tasklist_csv, ForegroundMissCache,
-    FOREGROUND_MISS_GRACE_MS,
+    get_process_info_by_pid, get_running_processes, is_foreground_observation_certain,
+    parse_tasklist_csv, ForegroundMissCache, FOREGROUND_MISS_GRACE_MS,
 };
 use razerautopollingrate::process::matching::{
     select_configured_polling_rate, select_foreground_polling_rate, select_target_polling_rate,
@@ -791,4 +791,30 @@ fn foreground_miss_cache_reports_miss_grace_state_accurately() {
     assert!(cache.is_in_miss_grace());
     cache.clear();
     assert!(!cache.is_in_miss_grace());
+}
+
+#[test]
+fn foreground_observation_certainty_requires_matching_resolved_hwnd() {
+    // Exact EVENT_SYSTEM_FOREGROUND HWND match with clean resolution -> certain (no settle timer)
+    assert!(is_foreground_observation_certain(
+        0x1234,
+        Some(0x1234),
+        true
+    ));
+    // Mismatched HWND during fullscreen transition -> uncertain (schedule settle check)
+    assert!(!is_foreground_observation_certain(
+        0x1234,
+        Some(0x5678),
+        true
+    ));
+    // Non-EVENT_SYSTEM_FOREGROUND event (expected_fg_hwnd = None) -> uncertain
+    assert!(!is_foreground_observation_certain(0x1234, None, true));
+    assert!(!is_foreground_observation_certain(0x1234, Some(0), true));
+    // Unresolved or null actual foreground HWND -> uncertain
+    assert!(!is_foreground_observation_certain(
+        0x1234,
+        Some(0x1234),
+        false
+    ));
+    assert!(!is_foreground_observation_certain(0, Some(0x1234), true));
 }

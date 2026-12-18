@@ -36,6 +36,10 @@ impl DetectionMode {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub inactive_polling_rate: u32,
@@ -44,6 +48,8 @@ pub struct AppSettings {
     pub auto_detect_games: bool,
     pub autostart: bool,
     pub automatic_update_checks: bool,
+    #[serde(default = "default_true")]
+    pub background_battery_polling: bool,
     pub diagnostic_logging: bool,
     pub verbose_diagnostic_logging: bool,
     pub polling_check_interval_ms: u64,
@@ -58,6 +64,7 @@ impl Default for AppSettings {
             auto_detect_games: true,
             autostart: true,
             automatic_update_checks: true,
+            background_battery_polling: true,
             diagnostic_logging: false,
             verbose_diagnostic_logging: false,
             polling_check_interval_ms: DEFAULT_POLLING_CHECK_INTERVAL_MS,
@@ -197,6 +204,10 @@ pub fn parse_app_config(content: &str) -> AppConfig {
         settings_map.and_then(|m| m.get("auto_check_updates")),
         defaults.automatic_update_checks,
     );
+    let background_battery_polling = parse_bool(
+        settings_map.and_then(|m| m.get("background_battery_polling")),
+        defaults.background_battery_polling,
+    );
     let diagnostic_logging = parse_bool(
         settings_map.and_then(|m| m.get("diagnostic_logging")),
         defaults.diagnostic_logging,
@@ -217,6 +228,7 @@ pub fn parse_app_config(content: &str) -> AppConfig {
         auto_detect_games,
         autostart,
         automatic_update_checks,
+        background_battery_polling,
         diagnostic_logging,
         verbose_diagnostic_logging,
         polling_check_interval_ms,
@@ -267,6 +279,10 @@ pub fn serialize_app_config(
     lines.push(format!(
         "auto_check_updates={}",
         settings.automatic_update_checks
+    ));
+    lines.push(format!(
+        "background_battery_polling={}",
+        settings.background_battery_polling
     ));
     lines.push(format!(
         "diagnostic_logging={}",

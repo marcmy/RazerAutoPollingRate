@@ -41,6 +41,7 @@ fn config_ini_serializes_settings_game_folders_and_ordered_rules() {
         auto_detect_games: false,
         autostart: false,
         automatic_update_checks: false,
+        background_battery_polling: false,
         diagnostic_logging: true,
         verbose_diagnostic_logging: true,
         polling_check_interval_ms: 500,
@@ -55,6 +56,7 @@ fn config_ini_serializes_settings_game_folders_and_ordered_rules() {
     assert!(text.contains("auto_detect_games=false"));
     assert!(text.contains("autostart=false"));
     assert!(text.contains("auto_check_updates=false"));
+    assert!(text.contains("background_battery_polling=false"));
     assert!(text.contains("diagnostic_logging=true"));
     assert!(text.contains("verbose_diagnostic_logging=true"));
     assert!(text.contains("polling_check_interval_ms=500"));
@@ -92,6 +94,10 @@ fn config_ini_reads_settings_folders_and_rules_back_in_numeric_order() {
     assert_eq!(loaded.settings.default_game_polling_rate, 8000);
     assert_eq!(loaded.settings.detection_mode, DetectionMode::Running);
     assert_eq!(loaded.settings.polling_check_interval_ms, 200);
+    assert!(loaded.settings.background_battery_polling);
+
+    let disabled_batt = parse_app_config("[settings]\nbackground_battery_polling=false\n");
+    assert!(!disabled_batt.settings.background_battery_polling);
     assert_eq!(loaded.game_folders, vec!["D:\\Games", "E:\\Portable Games"]);
     assert_eq!(loaded.entries.len(), 2);
     assert_eq!(loaded.entries[0].process_name, "r5apex.exe");

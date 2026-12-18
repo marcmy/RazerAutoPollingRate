@@ -1,6 +1,9 @@
 use crate::hardware::devices::{is_wireless_crazylight, MouseBackendKind, MouseIdentity};
 
 pub const MOUSE_IDLE_MS: u64 = 10_000;
+/// Idle pauses shorter than 10 minutes resume without sending RF verification reads,
+/// provided the target rate, Turbo state, selection, and USB connection are unchanged.
+pub const SHORT_IDLE_REVERIFY_MS: u64 = 10 * 60_000;
 
 #[derive(Debug, Clone)]
 pub struct IdleCheckInput<'a> {
@@ -28,13 +31,16 @@ pub struct IdleDecision {
 
 /// Sleep-preservation policy for the validated wireless Pulsar X2 CrazyLight (`3710:5406`).
 /// Stops all HID/USB configuration and battery queries after 10 seconds without real mouse input
-/// once rate & Turbo state are verified, and avoids redundant rate/Turbo reads while active.
+/// once rate & Turbo state are verified, avoids redundant rate/Turbo reads while active, and
+/// skips RF re-verification after short idle pauses (< 10 minutes) when nothing changed.
 #[derive(Debug)]
 pub struct MouseIdlePolicy {
     idle_ms: u64,
+    reverify_after_idle_ms: u64,
     started_at_ms: u64,
     verified_signature: Option<String>,
     paused: bool,
+    paused_at_ms: Option<u64>,
 }
 
 impl MouseIdlePolicy {
@@ -43,11 +49,21 @@ impl MouseIdlePolicy {
     }
 
     pub fn with_idle_ms(started_at_ms: u64, idle_ms: u64) -> Self {
+        Self::with_idle_and_reverify_ms(started_at_ms, idle_ms, SHORT_IDLE_REVERIFY_MS)
+    }
+
+    pub fn with_idle_and_reverify_ms(
+        started_at_ms: u64,
+        idle_ms: u64,
+        reverify_after_idle_ms: u64,
+    ) -> Self {
         Self {
             idle_ms,
+            reverify_after_idle_ms,
             started_at_ms,
             verified_signature: None,
             paused: false,
+            paused_at_ms: None,
         }
     }
 
@@ -62,6 +78,7 @@ impl MouseIdlePolicy {
     pub fn reset(&mut self) {
         self.verified_signature = None;
         self.paused = false;
+        self.paused_at_ms = None;
     }
 
     pub fn remaining_until_idle_ms(&self, last_input_ms: u64, now_ms: u64) -> u64 {
@@ -106,10 +123,25 @@ impl MouseIdlePolicy {
             && self.verified_signature.as_deref() == Some(signature.as_str());
 
         let pause = trusted && input.monitor_ready && idle_age_ms >= self.idle_ms;
-        // Waking from idle (`self.paused == true`) always forces one full verification check.
-        let skip_verification = trusted && !pause && !self.paused;
         let entered_idle = pause && !self.paused;
         let resumed = !pause && self.paused;
+        if entered_idle {
+            self.paused_at_ms = Some(input.now_ms);
+        }
+        // Short idle pauses (< reverify_after_idle_ms) resume without RF re-verification
+        // when the verified configuration and USB connection token are unchanged.
+        let short_idle_resume = resumed
+            && trusted
+            && self
+                .paused_at_ms
+                .map(|paused_at| {
+                    input.now_ms.saturating_sub(paused_at) < self.reverify_after_idle_ms
+                })
+                .unwrap_or(false);
+        let skip_verification = trusted && !pause && (!self.paused || short_idle_resume);
+        if !pause {
+            self.paused_at_ms = None;
+        }
         self.paused = pause;
 
         if !pause && !skip_verification {

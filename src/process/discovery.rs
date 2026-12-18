@@ -216,17 +216,68 @@ pub fn get_foreground_process_snapshot() -> Option<ProcessInfo> {
     None
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForegroundObservation {
+    pub process: Option<ProcessInfo>,
+    /// `true` when `GetForegroundWindow()` returned a non-null HWND that resolved cleanly
+    /// and matched the expected `EVENT_SYSTEM_FOREGROUND` HWND (so no delayed settle check is needed).
+    pub certain: bool,
+}
+
+/// Pure helper determining whether a foreground lookup is certain enough to skip
+/// a delayed post-transition settle re-check.
+pub fn is_foreground_observation_certain(
+    actual_fg_hwnd: isize,
+    expected_fg_hwnd: Option<isize>,
+    resolved_from_actual_fg: bool,
+) -> bool {
+    if !resolved_from_actual_fg || actual_fg_hwnd == 0 {
+        return false;
+    }
+    match expected_fg_hwnd {
+        Some(exp) if exp != 0 => actual_fg_hwnd == exp,
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+pub fn observe_foreground_process(expected_fg_hwnd: Option<isize>) -> ForegroundObservation {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    let fg_hwnd = unsafe { GetForegroundWindow() };
+    let fg_raw = fg_hwnd.0 as isize;
+    if fg_raw != 0 {
+        if let Some(info) = get_process_info_for_hwnd(fg_hwnd) {
+            return ForegroundObservation {
+                process: Some(info),
+                certain: is_foreground_observation_certain(fg_raw, expected_fg_hwnd, true),
+            };
+        }
+    }
+    if let Some(exp) = expected_fg_hwnd.filter(|&h| h != 0) {
+        let process = get_process_info_for_hwnd(windows::Win32::Foundation::HWND(exp as *mut _));
+        return ForegroundObservation {
+            process,
+            certain: false,
+        };
+    }
+    ForegroundObservation {
+        process: None,
+        certain: false,
+    }
+}
+
+#[cfg(not(windows))]
+pub fn observe_foreground_process(_expected_fg_hwnd: Option<isize>) -> ForegroundObservation {
+    ForegroundObservation {
+        process: None,
+        certain: false,
+    }
+}
+
 #[cfg(windows)]
 pub fn get_foreground_process_snapshot_with_fallback(fallback_hwnd: isize) -> Option<ProcessInfo> {
-    if let Some(info) = get_foreground_process_snapshot() {
-        return Some(info);
-    }
-    if fallback_hwnd != 0 {
-        return get_process_info_for_hwnd(windows::Win32::Foundation::HWND(
-            fallback_hwnd as *mut _,
-        ));
-    }
-    None
+    observe_foreground_process((fallback_hwnd != 0).then_some(fallback_hwnd)).process
 }
 
 #[cfg(not(windows))]
