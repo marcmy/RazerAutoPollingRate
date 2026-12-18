@@ -114,6 +114,8 @@ pub struct HidppSummary {
     pub device_index: u8,
     pub name: Option<String>,
     pub features: Vec<u16>,
+    /// `features` holds every feature the device said it has.
+    pub features_complete: bool,
 }
 
 /// What one protocol said on one collection. `replies` are raw and must be redacted before they

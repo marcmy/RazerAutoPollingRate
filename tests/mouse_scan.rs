@@ -1216,20 +1216,23 @@ fn hidpp_ignores_replies_that_do_not_echo_the_request() {
 #[test]
 fn hidpp_error_reply_fails_at_once() {
     // HID++ 2.0 errors use 0xFF. HID++ 1.0 receivers use 0x8F, usually in a short report.
-    for reply in [
-        hidpp(1, 0xFF, 0x00, &[0x0B, 0x05]),
-        hidpp(1, 0x8F, 0x00, &[0x0B, 0x08]),
-        vec![0x10, 1, 0x8F, 0x00, 0x0B, 0x08, 0x00],
+    for (code, text, reply) in [
+        (5, "HID++ error 0x05", hidpp(1, 0xFF, 0x00, &[0x0B, 0x05])),
+        (8, "HID++ error 0x08", hidpp(1, 0x8F, 0x00, &[0x0B, 0x08])),
+        (
+            8,
+            "HID++ error 0x08",
+            vec![0x10, 1, 0x8F, 0x00, 0x0B, 0x08, 0x00],
+        ),
     ] {
         let t = wire_target(0x046D, 0xC094);
         let col = &t.collections[1];
         let hid = fake(&t);
         on_lookup(&hid, 1, 0x8060, vec![reply]);
         let mut io = guarded(&hid, &t);
-        assert!(matches!(
-            lookup(&mut io, col, 1, 0x8060),
-            Err(ScanIoError::Transport(_))
-        ));
+        let error = lookup(&mut io, col, 1, 0x8060).unwrap_err();
+        assert_eq!(error, ScanIoError::Hidpp(code));
+        assert_eq!(error.to_string(), text);
         assert_eq!(hid.sent().len(), 1);
         assert_eq!(
             io.hidpp_request(col, 1, 0x8060, 1, [0; 3]),
@@ -1392,10 +1395,10 @@ fn error_replies_and_unanswered_pings_do_not_block_later_lookups() {
         io.hidpp_request(col, 1, 0x0000, 1, [0, 0, 0x5A]),
         Err(ScanIoError::NoReply)
     );
-    assert!(matches!(
+    assert_eq!(
         lookup(&mut io, col, 1, 0x0005),
-        Err(ScanIoError::Transport(_))
-    ));
+        Err(ScanIoError::Hidpp(0x05))
+    );
     assert_eq!(lookup(&mut io, col, 1, 0x8060).unwrap()[0], 9);
 }
 
@@ -1441,10 +1444,10 @@ fn hidpp_replies_count_only_from_the_interface_that_was_asked() {
     let hid = fake(&t);
     let error = vec![0x10, 1, 0x8F, 0x00, 0x0B, 0x08, 0x00];
     hid.on_output_from(&short.path, &prefix, vec![error]);
-    assert!(matches!(
+    assert_eq!(
         lookup(&mut guarded(&hid, &t), col, 1, 0x8060),
-        Err(ScanIoError::Transport(_))
-    ));
+        Err(ScanIoError::Hidpp(0x08))
+    );
 }
 
 #[test]
@@ -1572,10 +1575,10 @@ fn unanswered_confirmation_ends_hidpp_and_an_error_reply_only_learns_nothing() {
     let error = vec![hidpp(1, 0xFF, 0x00, &[0x0B, 0x05])];
     hid.on_output_in_turn(&prefix, vec![answer.clone(), error, answer]);
     let mut io = guarded(&hid, &t);
-    assert!(matches!(
+    assert_eq!(
         lookup(&mut io, col, 1, 0x8060),
-        Err(ScanIoError::Transport(_))
-    ));
+        Err(ScanIoError::Hidpp(0x05))
+    );
     assert_eq!(
         io.hidpp_request(col, 1, 0x8060, 1, [0; 3]),
         Err(ScanIoError::NotAllowed)

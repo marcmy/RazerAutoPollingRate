@@ -44,6 +44,7 @@ struct State {
     open_fail_codes: Vec<(String, u32)>,
     read_fail_codes: Vec<(String, u32)>,
     send_fail_code: Option<u32>,
+    request_fail_codes: Vec<(Vec<u8>, u32)>,
     silent_sends: usize,
     one_send_late: bool,
     held_back: Vec<QueuedInput>,
@@ -60,9 +61,15 @@ impl State {
         }
     }
 
-    fn send_failure(&self, context: &str) -> Result<(), HidError> {
+    fn send_failure(&self, report: &[u8], context: &str) -> Result<(), HidError> {
         self.failure(context)?;
-        match self.send_fail_code {
+        let request = scripted_request(report);
+        let of_request = self
+            .request_fail_codes
+            .iter()
+            .find(|(prefix, _)| request.starts_with(prefix))
+            .map(|(_, code)| *code);
+        match self.send_fail_code.or(of_request) {
             Some(code) => Err(HidError::Win32 {
                 context: format!("{context} (Win32Error={code})"),
                 code,
@@ -89,8 +96,7 @@ impl State {
             return;
         }
         let software_id = hidpp_software_id(report);
-        let mut request = report.to_vec();
-        translate_software_id(&mut request, software_id, SCRIPTED_SOFTWARE_ID);
+        let request = scripted_request(report);
         let scripted = self
             .output_replies
             .iter_mut()
@@ -123,6 +129,17 @@ fn hidpp_software_id(report: &[u8]) -> u8 {
         [0x11, _, _, function, ..] => function & 0x0F,
         _ => SCRIPTED_SOFTWARE_ID,
     }
+}
+
+/// A sent report as scripts write it.
+fn scripted_request(report: &[u8]) -> Vec<u8> {
+    let mut request = report.to_vec();
+    translate_software_id(
+        &mut request,
+        hidpp_software_id(report),
+        SCRIPTED_SOFTWARE_ID,
+    );
+    request
 }
 
 /// Rotates the software ID of a HID++ report so that `from` becomes `to`. Every other ID stays
@@ -239,6 +256,12 @@ impl ScriptedHid {
     /// Only sending output reports fails from now on, with this Win32 code.
     pub fn fail_send_with(&self, code: u32) {
         self.state.lock().unwrap().send_fail_code = Some(code);
+    }
+
+    /// Only sending output reports that start with `request_prefix` fails, with this Win32 code.
+    pub fn fail_request_with(&self, request_prefix: &[u8], code: u32) {
+        let mut s = self.state.lock().unwrap();
+        s.request_fail_codes.push((request_prefix.to_vec(), code));
     }
 
     /// The next `count` output reports are recorded but get no reply.
@@ -401,7 +424,7 @@ impl HidPlatform for ScriptedHid {
 
     fn send_output_report(&self, path: &str, report: &[u8]) -> Result<(), HidError> {
         let mut s = self.state.lock().unwrap();
-        s.send_failure("HidD_SetOutputReport failed")?;
+        s.send_failure(report, "HidD_SetOutputReport failed")?;
         s.opened.push(path.to_string());
         s.legacy_sent.push(report.to_vec());
         s.record_output(report);
@@ -447,7 +470,7 @@ impl HidPlatform for ScriptedHid {
         _timeout_ms: u32,
     ) -> Result<(), HidError> {
         let mut s = self.state.lock().unwrap();
-        s.send_failure("HID WriteFile failed")?;
+        s.send_failure(report, "HID WriteFile failed")?;
         s.opened.push(path.to_string());
         s.written.push(report.to_vec());
         s.record_output(report);

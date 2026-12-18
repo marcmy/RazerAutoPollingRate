@@ -60,6 +60,9 @@ pub enum ScanIoError {
     NoReply,
     #[error("The mouse was unplugged")]
     Unplugged,
+    /// The HID++ error code a Logitech device answered with.
+    #[error("HID++ error 0x{0:02X}")]
+    Hidpp(u8),
     #[error("{0}")]
     Open(String),
     #[error("{0}")]
@@ -362,7 +365,7 @@ impl<'a> GuardedIo<'a> {
         }
         match hidpp_reply(&request, &result?) {
             Some(Ok(payload)) => Ok(payload),
-            Some(Err(code)) => Err(ScanIoError::Transport(format!("HID++ error 0x{code:02X}"))),
+            Some(Err(code)) => Err(ScanIoError::Hidpp(code)),
             None => Err(ScanIoError::NoReply),
         }
     }

@@ -5,6 +5,8 @@
 //! device once its feature lookups can no longer be trusted. Its unit ID (feature `0x0003`) and
 //! the receiver's pairing information are never read.
 
+use std::time::{Duration, Instant};
+
 use super::wire::{GuardedIo, ScanIoError};
 use super::{HidppSummary, ProbeOutcome, ProbeResult, Protocol, ScanCollection, ScanTarget};
 
@@ -23,41 +25,55 @@ const NEWER_REPORT_RATE: u16 = 0x8061;
 /// A live device sends this back.
 const PING: u8 = 0x5A;
 const TYPE_MOUSE: u8 = 3;
+const TYPE_TRACKBALL: u8 = 5;
+const TYPE_RECEIVER: u8 = 7;
 
 /// Limits on what a device can make the scan read.
 const MAX_NAME_BYTES: usize = 64;
 const MAX_FEATURES: u8 = 127;
+/// For one mouse. A request already sent when the time is up is still waited for.
+const FEATURE_LIST_LIMIT: Duration = Duration::from_secs(10);
 
 type Payload = [u8; 16];
 
 /// What is at a device index.
 enum Found {
     Mouse(ProbeResult),
-    /// It answered, but did not say what it is.
-    UnknownType(ProbeResult),
-    /// Nothing, or a device that is not a mouse.
+    /// A device that did not say what it is, or a directly connected one that is not a mouse.
+    NotConfirmed(ProbeResult),
+    /// Nothing to report: a receiver, or something else than a mouse in one of its slots.
     Nothing,
 }
 
-/// Stops at the first collection with a mouse, because the others lead to the same devices. If no
-/// device gave a result, there is one result that says so.
+/// Stops at the first collection with a mouse, because the others lead to the same devices. One
+/// more result says so when a request failed or, failing that, when no mouse was found.
 pub fn probe(io: &mut GuardedIo<'_>, target: &ScanTarget) -> Result<Vec<ProbeResult>, ScanIoError> {
+    probe_with_list_limit(io, target, FEATURE_LIST_LIMIT)
+}
+
+/// `probe` with its own limit on the time spent on each mouse's feature list, for tests.
+#[doc(hidden)]
+pub fn probe_with_list_limit(
+    io: &mut GuardedIo<'_>,
+    target: &ScanTarget,
+    list_limit: Duration,
+) -> Result<Vec<ProbeResult>, ScanIoError> {
     let mut results = Vec::new();
-    let mut nothing: Option<ProbeResult> = None;
+    let mut first_col = None;
+    let mut failed = None;
+    let mut found_mouse = false;
     for col in target.collections.iter().filter(|c| is_hidpp(c)) {
-        let (found_mouse, failure) = sweep(io, col, &mut results)?;
+        first_col.get_or_insert(col);
+        found_mouse = sweep(io, col, list_limit, &mut results, &mut failed)?;
         if found_mouse {
             break;
         }
-        // A collection that could not be used says more than one that stayed silent.
-        if nothing.is_none() || failure.is_some() {
-            let outcome = failure.unwrap_or(ProbeOutcome::NoReply);
-            nothing = Some(result(col, outcome, Vec::new(), None));
-        }
     }
-    if results.is_empty() {
-        results.extend(nothing);
+    // A failure says more than silence, and is worth knowing even next to a mouse.
+    if failed.is_none() && !found_mouse {
+        failed = first_col.map(|col| result(col, ProbeOutcome::NoReply, Vec::new(), None));
     }
+    results.extend(failed);
     Ok(results)
 }
 
@@ -87,26 +103,36 @@ fn result(
     }
 }
 
-/// Checks every device index. Returns whether a mouse was found, and the failure that ended the
-/// sweep early, if any.
+/// Checks every device index and returns whether a mouse was found. The first failed request is
+/// kept in `failed`.
 fn sweep(
     io: &mut GuardedIo<'_>,
     col: &ScanCollection,
+    list_limit: Duration,
     results: &mut Vec<ProbeResult>,
-) -> Result<(bool, Option<ProbeOutcome>), ScanIoError> {
+    failed: &mut Option<ProbeResult>,
+) -> Result<bool, ScanIoError> {
     let mut found_mouse = false;
     for index in DIRECT_INDEXES.into_iter().chain(RECEIVER_SLOTS) {
         match io.hidpp_request(col, index, ROOT, 1, [0, 0, PING]) {
             Ok(payload) if payload[2] == PING => {}
-            Ok(_) | Err(ScanIoError::NoReply) => continue,
-            Err(error) if is_error_reply(&error) => continue,
-            // The collection itself is unusable, so the other indexes would fail too.
-            Err(error) => return Ok((found_mouse, Some(ProbeOutcome::from_error(error)?))),
+            Ok(_) | Err(ScanIoError::NoReply | ScanIoError::Hidpp(_)) => continue,
+            Err(error) => {
+                // One request can fail on its own. Other errors are about the whole collection.
+                let only_this_one = matches!(error, ScanIoError::Transport(_));
+                let outcome = ProbeOutcome::from_error(error)?;
+                failed.get_or_insert_with(|| result(col, outcome, Vec::new(), None));
+                if only_this_one {
+                    continue;
+                }
+                break;
+            }
         }
         let mut device = Device {
             io: &mut *io,
             col,
             index,
+            list_limit,
             replies: Vec::new(),
         };
         match device.read()? {
@@ -118,17 +144,11 @@ fn sweep(
                     break;
                 }
             }
-            Found::UnknownType(device) => results.push(device),
+            Found::NotConfirmed(device) => results.push(device),
             Found::Nothing => {}
         }
     }
-    Ok((found_mouse, None))
-}
-
-/// True when a device answered with a HID++ error, rather than the request failing on the way.
-/// `GuardedIo` tells the two apart only in the text.
-fn is_error_reply(error: &ScanIoError) -> bool {
-    matches!(error, ScanIoError::Transport(text) if text.starts_with("HID++ error"))
+    Ok(found_mouse)
 }
 
 /// `None` for a read that failed but does not end the scan.
@@ -144,6 +164,7 @@ struct Device<'d, 'a> {
     io: &'d mut GuardedIo<'a>,
     col: &'d ScanCollection,
     index: u8,
+    list_limit: Duration,
     /// Payloads in the order they were asked for, repeats included: they do not say what they
     /// answer, so the order is what explains them. There are never more than a few.
     replies: Vec<Vec<u8>>,
@@ -155,14 +176,20 @@ impl Device<'_, '_> {
             device_index: self.index,
             name: None,
             features: Vec::new(),
+            features_complete: false,
         };
         match optional(self.device_type())?.flatten() {
-            Some(TYPE_MOUSE) => {}
+            Some(TYPE_MOUSE | TYPE_TRACKBALL) => {}
+            Some(other) if other != TYPE_RECEIVER && DIRECT_INDEXES.contains(&self.index) => {
+                let note = format!("a device of type {other} answered, which is not a mouse");
+                let outcome = ProbeOutcome::Answered { note };
+                return Ok(Found::NotConfirmed(self.finish(outcome, summary)));
+            }
             Some(_) => return Ok(Found::Nothing),
             None => {
                 let note = "a device answered, but its type is unknown".to_string();
                 let outcome = ProbeOutcome::Answered { note };
-                return Ok(Found::UnknownType(self.finish(outcome, summary)));
+                return Ok(Found::NotConfirmed(self.finish(outcome, summary)));
             }
         }
         let outcome = match self.rate() {
@@ -177,7 +204,7 @@ impl Device<'_, '_> {
         };
         // Neither of these may lose the rate.
         summary.name = self.name()?;
-        summary.features = self.features()?;
+        (summary.features, summary.features_complete) = self.features()?;
         Ok(Found::Mouse(self.finish(outcome, summary)))
     }
 
@@ -257,16 +284,22 @@ impl Device<'_, '_> {
         Ok((!name.is_empty()).then(|| name.to_string()))
     }
 
-    /// As much of the feature list as could be read. The root feature is not in it.
-    fn features(&mut self) -> Result<Vec<u16>, ScanIoError> {
+    /// As much of the feature list as could be read, and whether that is all of it. The root
+    /// feature is not in it.
+    fn features(&mut self) -> Result<(Vec<u16>, bool), ScanIoError> {
+        let started = Instant::now();
         let mut features = Vec::new();
         if !matches!(optional(self.look_up(FEATURE_LIST))?, Some(1..)) {
-            return Ok(features);
+            return Ok((features, false));
         }
         let Some(count) = optional(self.ask(FEATURE_LIST, 0, 0))? else {
-            return Ok(features);
+            return Ok((features, false));
         };
-        for index in 1..=count[0].min(MAX_FEATURES) {
+        let count = count[0];
+        for index in 1..=count.min(MAX_FEATURES) {
+            if started.elapsed() >= self.list_limit {
+                break;
+            }
             let Some(payload) = optional(self.ask(FEATURE_LIST, 1, index))? else {
                 break;
             };
@@ -276,6 +309,8 @@ impl Device<'_, '_> {
             }
             features.push(feature);
         }
-        Ok(features)
+        // A device with this feature has at least one, so a count of 0 is not believed.
+        let complete = count > 0 && features.len() == usize::from(count);
+        Ok((features, complete))
     }
 }

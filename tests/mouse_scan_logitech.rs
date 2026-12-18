@@ -3,6 +3,8 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::scan_fixtures::{
     fake, guarded, hidpp, on_lookup, scripted_form, vendor_collection, wire_target,
 };
@@ -16,6 +18,7 @@ const DIRECT: u8 = 0xFF;
 const ALL_INDEXES: [u8; 8] = [0xFF, 0, 1, 2, 3, 4, 5, 6];
 const KEYBOARD: u8 = 0;
 const MOUSE: u8 = 3;
+const TRACKBALL: u8 = 5;
 const RECEIVER: u8 = 7;
 
 /// Feature set of an ordinary mouse. A feature's index is its position here plus one.
@@ -95,6 +98,10 @@ fn note(result: &ProbeResult) -> &str {
     }
 }
 
+fn is_failed(result: &ProbeResult) -> bool {
+    matches!(result.outcome, ProbeOutcome::Failed { .. }) && result.hidpp.is_none()
+}
+
 /// The payload a reply carries.
 fn payload(bytes: &[u8]) -> Vec<u8> {
     hidpp(0, 0, 0, bytes)[4..].to_vec()
@@ -121,6 +128,7 @@ fn hidpp_reads_rate_and_feature_list_for_a_wired_mouse() {
             device_index: DIRECT,
             name: Some(NAME.to_string()),
             features: FEATURES.to_vec(),
+            features_complete: true,
         }),
     };
     assert_eq!(results, [expected]);
@@ -288,6 +296,7 @@ fn hidpp_device_of_unknown_type_is_noted_and_not_read_further() {
 
         assert_eq!(results.len(), 2);
         assert!(note(&results[0]).contains("type is unknown"));
+        assert!(!summary(&results[0]).features_complete);
         let unknown = summary(&results[0]);
         assert_eq!((unknown.device_index, &unknown.name), (DIRECT, &None));
         assert_eq!(results[1].outcome, ProbeOutcome::Rate { hz: 1000 });
@@ -380,7 +389,8 @@ fn hidpp_error_reply_to_the_rate_read_is_failed_and_the_rest_is_still_read() {
 
     let results = run(&t, &hid);
 
-    assert!(matches!(results[0].outcome, ProbeOutcome::Failed { .. }));
+    let error = "HID++ error 0x05".to_string();
+    assert_eq!(results[0].outcome, ProbeOutcome::Failed { error });
     assert_eq!(summary(&results[0]).features, FEATURES);
 }
 
@@ -406,6 +416,7 @@ fn hidpp_failing_name_and_feature_list_do_not_lose_the_rate() {
     assert_eq!(results[0].outcome, ProbeOutcome::Rate { hz: 1000 });
     let summary = summary(&results[0]);
     assert_eq!((&summary.name, summary.features.len()), (&None, 0));
+    assert!(!summary.features_complete);
 }
 
 /// Scripts a mouse whose name and feature list are `name_chunk` and `feature` for each offset or
@@ -443,6 +454,7 @@ fn hidpp_name_and_feature_list_are_bounded() {
         .concat();
     assert_eq!(found.name, Some(expected));
     assert_eq!(found.features.len(), 127);
+    assert!(!found.features_complete);
 }
 
 #[test]
@@ -451,6 +463,7 @@ fn hidpp_name_and_feature_list_stop_at_repeated_or_empty_answers() {
     let found = run_endless(|_| b"Same old answer!".to_vec(), |_| 0x4000);
     assert_eq!(found.name.as_deref(), Some("Same old answer!"));
     assert_eq!(found.features, [0x4000]);
+    assert!(!found.features_complete);
 
     // Nothing after the second one, then more.
     let found = run_endless(
@@ -465,6 +478,7 @@ fn hidpp_name_and_feature_list_stop_at_repeated_or_empty_answers() {
     );
     assert_eq!(found.name, Some("A".repeat(16)));
     assert_eq!(found.features, [0x4001, 0x4002]);
+    assert!(!found.features_complete);
 }
 
 #[test]
@@ -519,7 +533,165 @@ fn hidpp_stops_at_the_first_collection_with_a_mouse() {
 
     let results = run(&t, &hid);
 
-    assert_eq!(results.len(), 1);
+    assert_eq!(results.len(), 2);
     assert_eq!(results[0].interface, Some(2));
+    assert!(matches!(results[0].outcome, ProbeOutcome::Rate { .. }));
+    assert_eq!(results[1].interface, Some(1));
+    assert!(is_failed(&results[1]));
     assert!(!hid.opened().contains(&t.collections[3].path));
+}
+
+#[test]
+fn hidpp_one_failing_index_is_reported_and_does_not_hide_a_later_mouse() {
+    let t = logitech_target();
+    let hid = fake(&t);
+    hid.fail_request_with(&[0x11, 0xFF, 0, 0x1B], 5);
+    // Only the first failure is reported.
+    hid.fail_request_with(&[0x11, 0, 0, 0x1B], 87);
+    script_empty(&hid, &[1, 3, 4, 5, 6]);
+    script_device(&hid, 2, MOUSE, &FEATURES, 1);
+
+    let results = run(&t, &hid);
+
+    assert_eq!(results.len(), 2);
+    assert_eq!(summary(&results[0]).device_index, 2);
+    assert_eq!(results[0].outcome, ProbeOutcome::Rate { hz: 1000 });
+    let failed = &results[1];
+    assert!(is_failed(failed));
+    assert!(matches!(&failed.outcome, ProbeOutcome::Failed { error } if error.contains("=5)")));
+}
+
+#[test]
+fn hidpp_failure_after_a_mouse_is_still_reported_and_the_sweep_goes_on() {
+    let t = logitech_target();
+    let hid = fake(&t);
+    script_empty(&hid, &[0xFF, 0, 3, 4, 5]);
+    script_device(&hid, 1, MOUSE, &FEATURES, 1);
+    hid.fail_request_with(&[0x11, 2, 0, 0x1B], 5);
+    script_device(&hid, 6, MOUSE, &FEATURES, 2);
+
+    let results = run(&t, &hid);
+
+    assert_eq!(results.len(), 3);
+    assert_eq!(summary(&results[0]).device_index, 1);
+    assert_eq!(summary(&results[1]).device_index, 6);
+    assert!(is_failed(&results[2]));
+}
+
+#[test]
+fn hidpp_untyped_device_does_not_hide_that_no_mouse_replied() {
+    let t = logitech_target();
+    for failing in [false, true] {
+        let hid = fake(&t);
+        // A receiver without 0x0005, and the mouse in slot 1 asleep or out of reach.
+        script_device(&hid, 0xFF, RECEIVER, &[0x0001], 1);
+        if failing {
+            hid.fail_request_with(&[0x11, 1, 0, 0x1B], 5);
+        }
+        script_empty(&hid, &[0, 2, 3, 4, 5, 6]);
+
+        let results = run(&t, &hid);
+
+        assert_eq!(results.len(), 2);
+        assert!(note(&results[0]).contains("type is unknown"));
+        if failing {
+            assert!(is_failed(&results[1]));
+        } else {
+            assert_eq!(results[1].outcome, ProbeOutcome::NoReply);
+            assert_eq!(results[1].hidpp, None);
+        }
+    }
+}
+
+#[test]
+fn hidpp_trackball_is_read_like_a_mouse() {
+    let t = logitech_target();
+    let hid = fake(&t);
+    script_device(&hid, DIRECT, TRACKBALL, &FEATURES, 8);
+
+    let results = run(&t, &hid);
+
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].outcome, ProbeOutcome::Rate { hz: 125 });
+    assert_eq!(summary(&results[0]).name.as_deref(), Some(NAME));
+    // It ends the sweep, as a wired mouse does.
+    assert!(hid.sent().iter().all(|r| r[1] == DIRECT));
+}
+
+#[test]
+fn hidpp_direct_device_that_is_not_a_mouse_is_named_by_its_type_number() {
+    let t = logitech_target();
+    for index in [0xFF, 0x00] {
+        let hid = fake(&t);
+        script_device(&hid, index, KEYBOARD, &FEATURES, 1);
+        // Slots are still checked, and the keyboard in one is skipped.
+        script_device(&hid, 1, KEYBOARD, &FEATURES, 1);
+        script_empty(&hid, &ALL_INDEXES);
+
+        let results = run(&t, &hid);
+
+        assert_eq!(results.len(), 2);
+        assert_eq!(
+            note(&results[0]),
+            "a device of type 0 answered, which is not a mouse"
+        );
+        assert_eq!(summary(&results[0]).device_index, index);
+        assert_eq!(results[1].outcome, ProbeOutcome::NoReply);
+        assert!(hid.sent().iter().any(|r| r[1] == 6));
+    }
+}
+
+#[test]
+fn hidpp_receiver_itself_is_skipped_without_a_result() {
+    let t = logitech_target();
+    let hid = fake(&t);
+    script_device(&hid, 0xFF, RECEIVER, &FEATURES, 1);
+    script_empty(&hid, &ALL_INDEXES);
+
+    let results = run(&t, &hid);
+
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].outcome, ProbeOutcome::NoReply);
+}
+
+#[test]
+fn hidpp_feature_list_stops_at_its_time_limit_and_keeps_what_was_read() {
+    let t = logitech_target();
+    let probe = |hid: &ScriptedHid, limit: u64| {
+        let limit = Duration::from_millis(limit);
+        logitech::probe_with_list_limit(&mut guarded(hid, &t), &t, limit).unwrap()
+    };
+    let hid = fake(&t);
+    // The third feature comes only after the first try's half second, past the limit.
+    let request = [0x11, DIRECT, 1, 0x1B, 3];
+    let third = hidpp(DIRECT, 1, 0x1B, &FEATURES[2].to_be_bytes());
+    hid.on_output_in_turn(&request, vec![vec![], vec![third]]);
+    script_wired(&hid, &FEATURES, 1);
+
+    let results = probe(&hid, 450);
+
+    assert_eq!(results[0].outcome, ProbeOutcome::Rate { hz: 1000 });
+    assert_eq!(summary(&results[0]).features, FEATURES[..3]);
+    assert!(!summary(&results[0]).features_complete);
+
+    let hid = fake(&t);
+    script_wired(&hid, &FEATURES, 1);
+    let results = probe(&hid, 0);
+    assert_eq!(results[0].outcome, ProbeOutcome::Rate { hz: 1000 });
+    assert!(summary(&results[0]).features.is_empty());
+    assert!(!summary(&results[0]).features_complete);
+}
+
+#[test]
+fn hidpp_feature_list_cut_short_by_an_error_is_incomplete() {
+    let t = logitech_target();
+    let hid = fake(&t);
+    let error = error_reply(DIRECT, 1, 0x1B, 0x02);
+    hid.on_output(&[0x11, DIRECT, 1, 0x1B, 5], vec![error]);
+    script_wired(&hid, &FEATURES, 1);
+
+    let results = run(&t, &hid);
+
+    assert_eq!(summary(&results[0]).features, FEATURES[..4]);
+    assert!(!summary(&results[0]).features_complete);
 }
