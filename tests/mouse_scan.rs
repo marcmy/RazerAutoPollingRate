@@ -1610,11 +1610,19 @@ fn late_reply_from_a_cancelled_scan_is_not_believed_by_the_next() {
     canceller.join().unwrap();
     assert_eq!(hid.sent().len(), 1);
 
-    // The first send here brings the old answer, index 3.
-    assert_eq!(
-        lookup(&mut guarded(&hid, &t), col, 1, 0x8060).map(|p| p[0]),
-        Ok(9)
-    );
+    // The first send here brings the old answer, index 3. It is normally ignored. Tests running in
+    // parallel share the ID counter, so the new scan can also get the old ID again: then the
+    // confirming lookup must disagree.
+    hid.on_output(&[0x11, 1, 9, 0x1B], vec![hidpp(1, 9, 0x1B, &[2])]);
+    let mut io = guarded(&hid, &t);
+    let found = lookup(&mut io, col, 1, 0x8060).map(|p| p[0]);
+    let rate = io.hidpp_request(col, 1, 0x8060, 1, [0; 3]).map(|p| p[0]);
+    match found {
+        Ok(index) => assert_eq!((index, rate), (9, Ok(2))),
+        Err(ScanIoError::Transport(_)) => assert_eq!(rate, Err(ScanIoError::NotAllowed)),
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(hid.sent().iter().all(|r| r[2] != 3), "{:02X?}", hid.sent());
 }
 
 #[test]
@@ -1685,6 +1693,34 @@ fn later_lookup_with_another_index_ends_hidpp() {
         on_lookup(&hid, 1, 0x8060, vec![hidpp(1, 0, 0x0B, &[later])]);
         assert!(matches!(
             lookup(&mut io, col, 1, 0x8060),
+            Err(ScanIoError::Transport(_))
+        ));
+        assert_hidpp_ended(&hid, &mut io, col, 1);
+    }
+}
+
+#[test]
+fn contradiction_ends_hidpp_even_if_the_confirmation_would_fail() {
+    let t = wire_target(0x046D, 0xC094);
+    let col = &t.collections[1];
+    let at = |index| vec![hidpp(1, 0, 0x0B, &[index])];
+    let error = vec![hidpp(1, 0xFF, 0x00, &[0x0B, 0x05])];
+    // 0x0001 is at 1 and 0x8060 at 9. Then 0x8060 claims another index, or 0x0005 that one.
+    for (feature, claimed) in [(0x8060, 4), (0x0005, 9)] {
+        let hid = fake(&t);
+        let mut io = guarded(&hid, &t);
+        for (feature, index) in [(0x0001, 1), (0x8060, 9)] {
+            on_lookup(&hid, 1, feature, at(index));
+            lookup(&mut io, col, 1, feature).unwrap();
+        }
+        hid.clear_output_replies();
+        let [hi, lo] = u16::to_be_bytes(feature);
+        hid.on_output_in_turn(
+            &[0x11, 1, 0x00, 0x0B, hi, lo],
+            vec![at(claimed), error.clone()],
+        );
+        assert!(matches!(
+            lookup(&mut io, col, 1, feature),
             Err(ScanIoError::Transport(_))
         ));
         assert_hidpp_ended(&hid, &mut io, col, 1);

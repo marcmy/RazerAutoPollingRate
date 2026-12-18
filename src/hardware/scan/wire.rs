@@ -301,11 +301,9 @@ impl<'a> GuardedIo<'a> {
         let payload = self.hidpp_exchange(col, device_index, 0, HIDPP_GET_FEATURE, params)?;
         let index = payload[0];
         let learnable = (1..0x80).contains(&index);
-        let confirmed = !learnable
-            || self.hidpp_exchange(col, device_index, 0, HIDPP_GET_FEATURE, params)?[0] == index;
 
         // A feature keeps its index, and no two features share one.
-        let contradicted = self
+        let mut contradicted = self
             .learned
             .iter()
             .any(|((path, device, feature), &known)| {
@@ -313,7 +311,11 @@ impl<'a> GuardedIo<'a> {
                     && *device == device_index
                     && (*feature == feature_id) != (known == index)
             });
-        if !confirmed || contradicted {
+        if learnable && !contradicted {
+            let second = self.hidpp_exchange(col, device_index, 0, HIDPP_GET_FEATURE, params)?;
+            contradicted = second[0] != index;
+        }
+        if contradicted {
             self.end_hidpp(col, device_index);
             return Err(ScanIoError::Transport(
                 "HID++ feature lookups contradict each other".to_string(),
