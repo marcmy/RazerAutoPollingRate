@@ -61,6 +61,21 @@ pub enum HidError {
     Message(String),
     #[error("HID read timed out after {0} ms")]
     Timeout(u32),
+    /// A Win32 failure that kept its error code. Displays as `context` alone, so diagnostics
+    /// read exactly as the equivalent `Message` did.
+    #[error("{context}")]
+    Win32 { context: String, code: u32 },
+}
+
+/// Report IDs and strings read from a HID collection's preparsed data. `0` in an ID list means
+/// the collection uses unnumbered reports; an empty list means no report of that kind exists.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HidCollectionDetails {
+    pub input_ids: Vec<u8>,
+    pub output_ids: Vec<u8>,
+    pub feature_ids: Vec<u8>,
+    pub manufacturer: Option<String>,
+    pub version: Option<u16>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +142,25 @@ pub trait HidPlatform: Send + Sync {
     fn send_output_report(&self, path: &str, report: &[u8]) -> Result<(), HidError>;
     fn open_feature(&self, path: &str) -> Result<Box<dyn HidFeatureHandle>, HidError>;
     fn close_all_output_handles(&self);
+
+    /// Reads report IDs, manufacturer and version of one collection without read/write access.
+    fn describe(&self, _path: &str) -> Result<HidCollectionDetails, HidError> {
+        Err(HidError::Message(
+            "describe is not supported by this HID platform".to_string(),
+        ))
+    }
+
+    /// Sends an output report with `WriteFile`, giving up after `timeout_ms`.
+    fn write_output_report(
+        &self,
+        _path: &str,
+        _report: &[u8],
+        _timeout_ms: u32,
+    ) -> Result<(), HidError> {
+        Err(HidError::Message(
+            "write_output_report is not supported by this HID platform".to_string(),
+        ))
+    }
 }
 
 // ============================================================================
@@ -146,20 +180,32 @@ mod win_impl {
     };
     use windows::Win32::Devices::HumanInterfaceDevice::{
         HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetFeature, HidD_GetHidGuid,
-        HidD_GetPreparsedData, HidD_GetProductString, HidD_GetSerialNumberString, HidD_SetFeature,
-        HidD_SetOutputReport, HidP_GetCaps, HIDD_ATTRIBUTES, HIDP_CAPS, HIDP_STATUS_SUCCESS,
-        PHIDP_PREPARSED_DATA,
+        HidD_GetManufacturerString, HidD_GetPreparsedData, HidD_GetProductString,
+        HidD_GetSerialNumberString, HidD_SetFeature, HidD_SetOutputReport, HidP_Feature,
+        HidP_GetButtonCaps, HidP_GetCaps, HidP_GetValueCaps, HidP_Input, HidP_Output,
+        HIDD_ATTRIBUTES, HIDP_BUTTON_CAPS, HIDP_CAPS, HIDP_REPORT_TYPE, HIDP_STATUS_SUCCESS,
+        HIDP_VALUE_CAPS, PHIDP_PREPARSED_DATA,
     };
     use windows::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_IO_PENDING, ERROR_SHARING_VIOLATION,
         HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, ReadFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
-        FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_OVERLAPPED,
+        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
     use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
     use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+
+    /// Win32 error code carried by a `windows` error (HRESULT_FROM_WIN32 values are unwrapped).
+    fn win32_code(e: &windows::core::Error) -> u32 {
+        let hr = e.code().0 as u32;
+        if hr >> 16 == 0x8007 {
+            hr & 0xFFFF
+        } else {
+            hr
+        }
+    }
 
     fn to_wide(s: &str) -> Vec<u16> {
         OsStr::new(s)
@@ -196,7 +242,10 @@ mod win_impl {
                 || code == ERROR_SHARING_VIOLATION.to_hresult();
             HidOpenFailure {
                 retry_query_only,
-                error: HidError::Message(format!("CreateFileW({path}) failed: {e}")),
+                error: HidError::Win32 {
+                    context: format!("CreateFileW({path}) failed: {e}"),
+                    code: win32_code(&e),
+                },
             }
         })?;
         if handle == INVALID_HANDLE_VALUE || handle.0.is_null() {
@@ -217,9 +266,10 @@ mod win_impl {
             let mut preparsed = PHIDP_PREPARSED_DATA::default();
             if HidD_GetPreparsedData(handle, &mut preparsed) == 0 {
                 let code = GetLastError().0;
-                return Err(HidError::Message(format!(
-                    "HidD_GetPreparsedData({path}) failed (Win32Error={code})"
-                )));
+                return Err(HidError::Win32 {
+                    context: format!("HidD_GetPreparsedData({path}) failed (Win32Error={code})"),
+                    code,
+                });
             }
             let mut caps = HIDP_CAPS::default();
             let status = HidP_GetCaps(preparsed, &mut caps);
@@ -386,6 +436,206 @@ mod win_impl {
         Ok(results)
     }
 
+    /// Report IDs of one report type, from both its button and value capabilities.
+    unsafe fn report_ids(
+        preparsed: PHIDP_PREPARSED_DATA,
+        report_type: HIDP_REPORT_TYPE,
+        button_count: u16,
+        value_count: u16,
+        path: &str,
+    ) -> Result<Vec<u8>, HidError> {
+        let mut ids = Vec::new();
+        if button_count > 0 {
+            let mut len = button_count;
+            let mut caps: Vec<HIDP_BUTTON_CAPS> =
+                (0..len).map(|_| HIDP_BUTTON_CAPS::default()).collect();
+            let status = HidP_GetButtonCaps(report_type, caps.as_mut_ptr(), &mut len, preparsed);
+            if status != HIDP_STATUS_SUCCESS {
+                return Err(HidError::Message(format!(
+                    "HidP_GetButtonCaps({path}) failed (NTSTATUS=0x{:08x})",
+                    status.0
+                )));
+            }
+            ids.extend(caps[..len as usize].iter().map(|c| c.ReportID));
+        }
+        if value_count > 0 {
+            let mut len = value_count;
+            let mut caps: Vec<HIDP_VALUE_CAPS> =
+                (0..len).map(|_| HIDP_VALUE_CAPS::default()).collect();
+            let status = HidP_GetValueCaps(report_type, caps.as_mut_ptr(), &mut len, preparsed);
+            if status != HIDP_STATUS_SUCCESS {
+                return Err(HidError::Message(format!(
+                    "HidP_GetValueCaps({path}) failed (NTSTATUS=0x{:08x})",
+                    status.0
+                )));
+            }
+            ids.extend(caps[..len as usize].iter().map(|c| c.ReportID));
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(ids)
+    }
+
+    fn describe_from_handle(handle: HANDLE, path: &str) -> Result<HidCollectionDetails, HidError> {
+        unsafe {
+            let mut preparsed = PHIDP_PREPARSED_DATA::default();
+            if HidD_GetPreparsedData(handle, &mut preparsed) == 0 {
+                let code = GetLastError().0;
+                return Err(HidError::Win32 {
+                    context: format!("HidD_GetPreparsedData({path}) failed (Win32Error={code})"),
+                    code,
+                });
+            }
+            let mut caps = HIDP_CAPS::default();
+            let status = HidP_GetCaps(preparsed, &mut caps);
+            let ids = if status == HIDP_STATUS_SUCCESS {
+                report_ids(
+                    preparsed,
+                    HidP_Input,
+                    caps.NumberInputButtonCaps,
+                    caps.NumberInputValueCaps,
+                    path,
+                )
+                .and_then(|input| {
+                    let output = report_ids(
+                        preparsed,
+                        HidP_Output,
+                        caps.NumberOutputButtonCaps,
+                        caps.NumberOutputValueCaps,
+                        path,
+                    )?;
+                    let feature = report_ids(
+                        preparsed,
+                        HidP_Feature,
+                        caps.NumberFeatureButtonCaps,
+                        caps.NumberFeatureValueCaps,
+                        path,
+                    )?;
+                    Ok((input, output, feature))
+                })
+            } else {
+                Err(HidError::Message(format!(
+                    "HidP_GetCaps({path}) failed (NTSTATUS=0x{:08x})",
+                    status.0
+                )))
+            };
+            let _ = HidD_FreePreparsedData(preparsed);
+            let (input_ids, output_ids, feature_ids) = ids?;
+
+            let mut attrs = HIDD_ATTRIBUTES {
+                Size: std::mem::size_of::<HIDD_ATTRIBUTES>() as u32,
+                ..Default::default()
+            };
+            let version =
+                (HidD_GetAttributes(handle, &mut attrs) != 0).then_some(attrs.VersionNumber);
+            Ok(HidCollectionDetails {
+                input_ids,
+                output_ids,
+                feature_ids,
+                manufacturer: read_hid_string(handle, HidD_GetManufacturerString),
+                version,
+            })
+        }
+    }
+
+    pub fn describe_win32(path: &str) -> Result<HidCollectionDetails, HidError> {
+        // desiredAccess = 0 so OS-exclusive mouse/keyboard collections can still be described.
+        let handle = open_hid_handle(path, 0, false)?;
+        let res = describe_from_handle(handle, path);
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        res
+    }
+
+    fn write_on_handle(
+        handle: HANDLE,
+        event: HANDLE,
+        path: &str,
+        report: &[u8],
+        timeout_ms: u32,
+    ) -> Result<(), HidError> {
+        let caps = inspect_caps_from_handle(handle, path)?;
+        if caps.output_report_byte_length == 0 {
+            return Err(HidError::Message(format!(
+                "HID device {path} has OutputReportByteLength=0"
+            )));
+        }
+        let buf_len = report.len().max(caps.output_report_byte_length as usize);
+        let mut padded = vec![0u8; buf_len];
+        padded[..report.len()].copy_from_slice(report);
+
+        let mut overlapped = OVERLAPPED {
+            hEvent: event,
+            ..Default::default()
+        };
+        let mut written = 0u32;
+        let res = unsafe { WriteFile(handle, Some(&padded), None, Some(&mut overlapped)) };
+        if res.is_err() {
+            let err = unsafe { GetLastError() };
+            if err != ERROR_IO_PENDING {
+                return Err(HidError::Win32 {
+                    context: format!("HID WriteFile failed (Win32Error={})", err.0),
+                    code: err.0,
+                });
+            }
+        }
+        let wait = unsafe { WaitForSingleObject(event, timeout_ms) };
+        if wait != WAIT_OBJECT_0 {
+            // CRITICAL: cancel and wait for the I/O to finish before `padded` is freed.
+            unsafe {
+                let _ = CancelIoEx(handle, Some(&overlapped));
+                let _ = GetOverlappedResult(handle, &overlapped, &mut written, true);
+            }
+            return if wait == WAIT_TIMEOUT {
+                Err(HidError::Timeout(timeout_ms))
+            } else {
+                Err(HidError::Message(format!(
+                    "HID WaitForSingleObject failed (status=0x{:x})",
+                    wait.0
+                )))
+            };
+        }
+        unsafe { GetOverlappedResult(handle, &overlapped, &mut written, false) }.map_err(|e| {
+            HidError::Win32 {
+                context: format!("GetOverlappedResult failed: {e}"),
+                code: win32_code(&e),
+            }
+        })?;
+        if (written as usize) < padded.len() {
+            return Err(HidError::Message(format!(
+                "HID WriteFile wrote {written} of {} bytes",
+                padded.len()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Writes one output report with overlapped `WriteFile` on a fresh handle, so a hung device
+    /// cannot block past `timeout_ms`.
+    pub fn write_output_report_win32(
+        path: &str,
+        report: &[u8],
+        timeout_ms: u32,
+    ) -> Result<(), HidError> {
+        let handle = open_hid_handle(path, FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0, true)?;
+        let event = match unsafe { CreateEventW(None, true, false, None) } {
+            Ok(event) => event,
+            Err(e) => {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                return Err(HidError::Message(format!("CreateEventW failed: {e}")));
+            }
+        };
+        let res = write_on_handle(handle, event, path, report, timeout_ms);
+        unsafe {
+            let _ = CloseHandle(event);
+            let _ = CloseHandle(handle);
+        }
+        res
+    }
+
     pub struct Win32HidInputHandle {
         handle: HANDLE,
         event: HANDLE,
@@ -429,23 +679,29 @@ mod win_impl {
             if res.is_ok() {
                 unsafe {
                     GetOverlappedResult(self.handle, &overlapped, &mut bytes_read, false).map_err(
-                        |e| HidError::Message(format!("GetOverlappedResult failed: {e}")),
+                        |e| HidError::Win32 {
+                            context: format!("GetOverlappedResult failed: {e}"),
+                            code: win32_code(&e),
+                        },
                     )?;
                 }
                 return Ok(bytes_read as usize);
             }
             let err = unsafe { GetLastError() };
             if err != ERROR_IO_PENDING {
-                return Err(HidError::Message(format!(
-                    "HID ReadFile failed (Win32Error={})",
-                    err.0
-                )));
+                return Err(HidError::Win32 {
+                    context: format!("HID ReadFile failed (Win32Error={})", err.0),
+                    code: err.0,
+                });
             }
             let wait = unsafe { WaitForSingleObject(self.event, timeout_ms) };
             if wait == WAIT_OBJECT_0 {
                 unsafe {
                     GetOverlappedResult(self.handle, &overlapped, &mut bytes_read, false).map_err(
-                        |e| HidError::Message(format!("GetOverlappedResult failed: {e}")),
+                        |e| HidError::Win32 {
+                            context: format!("GetOverlappedResult failed: {e}"),
+                            code: win32_code(&e),
+                        },
                     )?;
                 }
                 return Ok(bytes_read as usize);
@@ -521,10 +777,13 @@ mod win_impl {
                 Ok(data.len())
             } else {
                 let code = unsafe { GetLastError().0 };
-                Err(HidError::Message(format!(
-                    "HidD_SetFeature failed (Win32Error={code}, access={})",
-                    self.access_mode.as_str()
-                )))
+                Err(HidError::Win32 {
+                    context: format!(
+                        "HidD_SetFeature failed (Win32Error={code}, access={})",
+                        self.access_mode.as_str()
+                    ),
+                    code,
+                })
             }
         }
 
@@ -543,10 +802,13 @@ mod win_impl {
                 Ok(buf)
             } else {
                 let code = unsafe { GetLastError().0 };
-                Err(HidError::Message(format!(
-                    "HidD_GetFeature failed (Win32Error={code}, access={})",
-                    self.access_mode.as_str()
-                )))
+                Err(HidError::Win32 {
+                    context: format!(
+                        "HidD_GetFeature failed (Win32Error={code}, access={})",
+                        self.access_mode.as_str()
+                    ),
+                    code,
+                })
             }
         }
 
@@ -711,6 +973,19 @@ mod win_impl {
 
         fn close_all_output_handles(&self) {
             global_output_pool().close_all();
+        }
+
+        fn describe(&self, path: &str) -> Result<HidCollectionDetails, HidError> {
+            describe_win32(path)
+        }
+
+        fn write_output_report(
+            &self,
+            path: &str,
+            report: &[u8],
+            timeout_ms: u32,
+        ) -> Result<(), HidError> {
+            write_output_report_win32(path, report, timeout_ms)
         }
     }
 }
