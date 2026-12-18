@@ -1,5 +1,12 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use razerautopollingrate::app::controller::{
+    can_use_verified_wireless_fast_path, compute_verified_wireless_wait,
+    wireless_timeout_should_check, InactiveScreenChecks, VerifiedWirelessFastPathInput,
+    VerifiedWirelessState, WirelessWaitInput, INACTIVE_SCREEN_MAX_CHECK_ATTEMPTS,
+};
 
 use razerautopollingrate::config::app_config::DetectionMode;
 use razerautopollingrate::config::rules::parse_process_config;
@@ -10,7 +17,9 @@ use razerautopollingrate::hardware::devices::{
     RAZER_VENDOR_ID,
 };
 use razerautopollingrate::hardware::discovery::DiscoverySummary;
-use razerautopollingrate::hardware::idle::{IdleCheckInput, MouseIdlePolicy, MOUSE_IDLE_MS};
+use razerautopollingrate::hardware::idle::{
+    IdleCheckInput, MouseIdlePolicy, MOUSE_IDLE_MS, SHORT_IDLE_REVERIFY_MS,
+};
 use razerautopollingrate::hardware::presentation::{
     MouseStatusNormalizer, NO_SUPPORTED_MOUSE_FOUND,
 };
@@ -25,7 +34,10 @@ use razerautopollingrate::hardware::runtime::{
     retry_immediately, select_preferred_mouse_backend, BackendCapabilities, BackendError,
     CheckGuard, DeviceRuntimeInfo, GuardRunResult, MouseBackend,
 };
-use razerautopollingrate::hardware::telemetry::{format_mouse_telemetry, MouseTelemetryReader};
+use razerautopollingrate::hardware::telemetry::{
+    format_mouse_telemetry, MouseTelemetryReader, BATTERY_REFRESH_MS,
+    WIRELESS_BACKGROUND_BATTERY_REFRESH_MS,
+};
 use razerautopollingrate::hardware::turbo::{apply_turbo_mode, supports_turbo_mode};
 use razerautopollingrate::hardware::win_usb_enum::UsbDeviceSummary;
 use razerautopollingrate::platform::single_instance::acquire_single_instance_with;
@@ -1232,4 +1244,574 @@ fn mouse_idle_integration_one_hour_pause_continuous_battery_wake_and_fallback_on
         }
     }
     assert_eq!(warnings, 1);
+}
+
+#[test]
+fn telemetry_reader_supports_five_minute_wireless_background_interval() {
+    struct WirelessBattMock {
+        calls: usize,
+        info: DeviceRuntimeInfo,
+    }
+    impl MouseBackend for WirelessBattMock {
+        fn id(&self) -> &'static str {
+            "pulsar-x2-crazylight"
+        }
+        fn name(&self) -> Option<&str> {
+            Some("Pulsar X2 CrazyLight")
+        }
+        fn connection(&self) -> Option<ConnectionKind> {
+            Some(ConnectionKind::Wireless)
+        }
+        fn can_write(&self) -> bool {
+            true
+        }
+        fn supported_rates(&self) -> &[u32] {
+            &[125, 1000, 4000]
+        }
+        fn is_8k_compatible(&self) -> bool {
+            true
+        }
+        fn capabilities(&self) -> BackendCapabilities {
+            BackendCapabilities {
+                turbo_mode: true,
+                battery: true,
+            }
+        }
+        fn device_info(&self) -> &DeviceRuntimeInfo {
+            &self.info
+        }
+        fn discover(&mut self) -> Result<(), BackendError> {
+            Ok(())
+        }
+        fn open(&mut self) -> Result<(), BackendError> {
+            Ok(())
+        }
+        fn close(&mut self) {}
+        fn get_polling_rate(&mut self) -> Result<u32, BackendError> {
+            Ok(125)
+        }
+        fn set_polling_rate(&mut self, r: u32) -> Result<u32, BackendError> {
+            Ok(r)
+        }
+        fn get_battery_status(&mut self) -> Result<BatteryReply, BackendError> {
+            self.calls += 1;
+            Ok(BatteryReply {
+                battery_percent: 80,
+                charging: false,
+                voltage_mv: Some(4020),
+                battery_id: Some("1bcbc4".into()),
+            })
+        }
+    }
+
+    let mut mock = WirelessBattMock {
+        calls: 0,
+        info: DeviceRuntimeInfo {
+            vendor_id: CRAZYLIGHT_VENDOR_ID,
+            product_id: CRAZYLIGHT_WIRELESS_PID,
+            ..Default::default()
+        },
+    };
+    let mut reader = MouseTelemetryReader::new(None, |_| {});
+    let _ = reader.read_with_interval(&mut mock, 0, WIRELESS_BACKGROUND_BATTERY_REFRESH_MS);
+    assert_eq!(mock.calls, 1);
+
+    // Still cached at 60s and 299.9s under the 5-minute wireless background cadence
+    assert!(!reader.is_due_with_interval(60_000, WIRELESS_BACKGROUND_BATTERY_REFRESH_MS));
+    assert_eq!(
+        reader.remaining_until_due_ms_with_interval(60_000, WIRELESS_BACKGROUND_BATTERY_REFRESH_MS),
+        240_000
+    );
+    let _ = reader.read_with_interval(&mut mock, 299_999, WIRELESS_BACKGROUND_BATTERY_REFRESH_MS);
+    assert_eq!(mock.calls, 1);
+
+    // Refreshes at 300_000 ms (5 minutes)
+    assert!(reader.is_due_with_interval(300_000, WIRELESS_BACKGROUND_BATTERY_REFRESH_MS));
+    let _ = reader.read_with_interval(&mut mock, 300_000, WIRELESS_BACKGROUND_BATTERY_REFRESH_MS);
+    assert_eq!(mock.calls, 2);
+
+    // Switching back to 60s cadence (e.g., Settings opened or cable attached) refreshes at +60s
+    assert!(reader.is_due_with_interval(360_000, BATTERY_REFRESH_MS));
+    let _ = reader.read_with_interval(&mut mock, 360_000, BATTERY_REFRESH_MS);
+    assert_eq!(mock.calls, 3);
+}
+
+#[test]
+fn raw_mouse_filter_process_packet_with_identity_and_cache_clear() {
+    let mut filter = RawMouseFilter::new();
+    let cl_path = r"\\?\HID#VID_3710&PID_5406&MI_00#1";
+    let cl_id = classify_known_mouse(CRAZYLIGHT_VENDOR_ID, CRAZYLIGHT_WIRELESS_PID, None);
+
+    assert!(filter
+        .process_packet_with_identity(cl_path, cl_id.as_ref(), 2, 0, 100)
+        .is_none());
+    let activated = filter.process_packet_with_identity(cl_path, cl_id.as_ref(), 1, 0, 120);
+    assert!(matches!(
+        activated,
+        Some(RawMouseEvent::Mouse {
+            identity: Some(_),
+            ..
+        })
+    ));
+    // Continuous motion (< 250ms gaps) stays quiet until 1000ms heartbeat
+    for ts in [300u64, 500, 700, 900, 1100] {
+        assert!(filter
+            .process_packet_with_identity(cl_path, cl_id.as_ref(), 5, 0, ts)
+            .is_none());
+    }
+    let hb = filter.process_packet_with_identity(cl_path, cl_id.as_ref(), 5, 0, 1200);
+    assert!(matches!(
+        hb,
+        Some(RawMouseEvent::InputHeartbeat {
+            identity: Some(_),
+            ..
+        })
+    ));
+    filter.clear_device_cache();
+}
+
+#[test]
+fn idle_policy_skips_reverification_on_short_idle_resume_but_verifies_on_long_idle_or_change() {
+    let cl = MouseIdentity {
+        backend: MouseBackendKind::Pulsar,
+        vendor_id: CRAZYLIGHT_VENDOR_ID,
+        product_id: CRAZYLIGHT_WIRELESS_PID,
+        serial_number: Some("S1".into()),
+    };
+    let mut policy = MouseIdlePolicy::new(1000);
+
+    // Initial verify
+    let d0 = policy.decide(&IdleCheckInput {
+        mouse: Some(&cl),
+        connection_token: Some("receiver:1"),
+        last_input_ms: 1000,
+        monitor_ready: true,
+        target_rate: 125,
+        turbo_target: false,
+        enabled: true,
+        selection_key: "desktop",
+        now_ms: 1000,
+    });
+    assert!(!d0.pause && !d0.skip_verification);
+    policy.mark_verified(d0.signature);
+
+    // Pause after 10s idle
+    let p1 = policy.decide(&IdleCheckInput {
+        mouse: Some(&cl),
+        connection_token: Some("receiver:1"),
+        last_input_ms: 1000,
+        monitor_ready: true,
+        target_rate: 125,
+        turbo_target: false,
+        enabled: true,
+        selection_key: "desktop",
+        now_ms: 1000 + MOUSE_IDLE_MS,
+    });
+    assert!(p1.pause && p1.entered_idle);
+
+    // Resume after 30s (short idle < 10 min) with nothing changed -> skip RF re-verification!
+    let t_short = 1000 + MOUSE_IDLE_MS + 30_000;
+    let r_short = policy.decide(&IdleCheckInput {
+        mouse: Some(&cl),
+        connection_token: Some("receiver:1"),
+        last_input_ms: t_short,
+        monitor_ready: true,
+        target_rate: 125,
+        turbo_target: false,
+        enabled: true,
+        selection_key: "desktop",
+        now_ms: t_short,
+    });
+    assert!(!r_short.pause && r_short.resumed && r_short.skip_verification);
+
+    // Pause again, then resume at SHORT_IDLE_REVERIFY_MS - 1 -> still skips re-verification
+    let p2_t = t_short + MOUSE_IDLE_MS;
+    let p2 = policy.decide(&IdleCheckInput {
+        mouse: Some(&cl),
+        connection_token: Some("receiver:1"),
+        last_input_ms: t_short,
+        monitor_ready: true,
+        target_rate: 125,
+        turbo_target: false,
+        enabled: true,
+        selection_key: "desktop",
+        now_ms: p2_t,
+    });
+    assert!(p2.pause && p2.entered_idle);
+    let t_just_under = p2_t + SHORT_IDLE_REVERIFY_MS - 1;
+    let r_under = policy.decide(&IdleCheckInput {
+        mouse: Some(&cl),
+        connection_token: Some("receiver:1"),
+        last_input_ms: t_just_under,
+        monitor_ready: true,
+        target_rate: 125,
+        turbo_target: false,
+        enabled: true,
+        selection_key: "desktop",
+        now_ms: t_just_under,
+    });
+    assert!(!r_under.pause && r_under.resumed && r_under.skip_verification);
+
+    // Pause again, then reconnect (connection_token changes) after 30s -> must verify!
+    let p3_t = t_just_under + MOUSE_IDLE_MS;
+    let p3 = policy.decide(&IdleCheckInput {
+        mouse: Some(&cl),
+        connection_token: Some("receiver:1"),
+        last_input_ms: t_just_under,
+        monitor_ready: true,
+        target_rate: 125,
+        turbo_target: false,
+        enabled: true,
+        selection_key: "desktop",
+        now_ms: p3_t,
+    });
+    assert!(p3.pause);
+    let r_reconn = policy.decide(&IdleCheckInput {
+        mouse: Some(&cl),
+        connection_token: Some("receiver:2"),
+        last_input_ms: p3_t + 30_000,
+        monitor_ready: true,
+        target_rate: 125,
+        turbo_target: false,
+        enabled: true,
+        selection_key: "desktop",
+        now_ms: p3_t + 30_000,
+    });
+    assert!(!r_reconn.pause && r_reconn.resumed && !r_reconn.skip_verification);
+    policy.mark_verified(r_reconn.signature);
+
+    // Pause again, then reset() (system resume / profile change / HID error) -> must verify!
+    let p4_t = p3_t + 30_000 + MOUSE_IDLE_MS;
+    let p4 = policy.decide(&IdleCheckInput {
+        mouse: Some(&cl),
+        connection_token: Some("receiver:2"),
+        last_input_ms: p3_t + 30_000,
+        monitor_ready: true,
+        target_rate: 125,
+        turbo_target: false,
+        enabled: true,
+        selection_key: "desktop",
+        now_ms: p4_t,
+    });
+    assert!(p4.pause);
+    policy.reset();
+    let r_reset = policy.decide(&IdleCheckInput {
+        mouse: Some(&cl),
+        connection_token: Some("receiver:2"),
+        last_input_ms: p4_t + 5_000,
+        monitor_ready: true,
+        target_rate: 125,
+        turbo_target: false,
+        enabled: true,
+        selection_key: "desktop",
+        now_ms: p4_t + 5_000,
+    });
+    assert!(!r_reset.pause && !r_reset.skip_verification);
+    policy.mark_verified(r_reset.signature);
+
+    // Long idle (>= SHORT_IDLE_REVERIFY_MS) -> safety verification runs once on resume
+    let p5_t = p4_t + 5_000 + MOUSE_IDLE_MS;
+    let p5 = policy.decide(&IdleCheckInput {
+        mouse: Some(&cl),
+        connection_token: Some("receiver:2"),
+        last_input_ms: p4_t + 5_000,
+        monitor_ready: true,
+        target_rate: 125,
+        turbo_target: false,
+        enabled: true,
+        selection_key: "desktop",
+        now_ms: p5_t,
+    });
+    assert!(p5.pause);
+    let t_long = p5_t + SHORT_IDLE_REVERIFY_MS;
+    let r_long = policy.decide(&IdleCheckInput {
+        mouse: Some(&cl),
+        connection_token: Some("receiver:2"),
+        last_input_ms: t_long,
+        monitor_ready: true,
+        target_rate: 125,
+        turbo_target: false,
+        enabled: true,
+        selection_key: "desktop",
+        now_ms: t_long,
+    });
+    assert!(!r_long.pause && r_long.resumed && !r_long.skip_verification);
+}
+
+#[test]
+fn verified_wireless_fast_path_invalidates_when_switching_to_connected_razer() {
+    let mut tracker = MouseActivityTracker::new();
+    tracker.set_monitoring_ready(true);
+
+    let cl_usb = UsbDeviceSummary {
+        vendor_id: CRAZYLIGHT_VENDOR_ID,
+        product_id: CRAZYLIGHT_WIRELESS_PID,
+        serial_number: None,
+    };
+    let razer_usb = UsbDeviceSummary {
+        vendor_id: RAZER_VENDOR_ID,
+        product_id: 0x00BF,
+        serial_number: None,
+    };
+    let cl_id = classify_known_mouse(CRAZYLIGHT_VENDOR_ID, CRAZYLIGHT_WIRELESS_PID, None).unwrap();
+    let razer_id = classify_known_mouse(RAZER_VENDOR_ID, 0x00BF, None).unwrap();
+
+    // Start active on wireless CrazyLight while Razer is already plugged in
+    tracker.record_activity(cl_id.clone(), 1_000);
+    let discovery = DiscoverySummary::classify(&[cl_usb, razer_usb]);
+    let chosen = tracker.choose_preferred_mouse(&discovery).unwrap();
+    assert_eq!(chosen.backend, MouseBackendKind::Pulsar);
+    let gen_cl = tracker.selection_generation();
+    assert!(gen_cl >= 1);
+
+    let cached = VerifiedWirelessState {
+        requested_target: 125,
+        turbo_target: false,
+        selection_key: "desktop".to_string(),
+        detection_enabled: true,
+        selected_mouse: Some(cl_id.clone()),
+        selection_generation: gen_cl,
+    };
+
+    // Unchanged CrazyLight + unchanged foreground -> fast path skips USB discovery
+    assert!(can_use_verified_wireless_fast_path(
+        &VerifiedWirelessFastPathInput {
+            first_run: false,
+            force_usb_refresh: false,
+            was_verified_wireless: true,
+            was_paused: false,
+            settings_open: false,
+            display_or_session_inactive: false,
+            cached: Some(&cached),
+            current: &cached,
+            monitor_ready: true,
+            remaining_until_idle_ms: 8_000,
+            battery_polling_enabled: true,
+            battery_due: false,
+        }
+    ));
+
+    // User moves already-connected Razer mouse with identical foreground target
+    assert!(tracker.handle_raw_event(
+        &RawMouseEvent::Mouse {
+            device_path: r"\\?\HID#VID_1532&PID_00BF&MI_00#1".into(),
+            identity: Some(razer_id.clone()),
+        },
+        2_000,
+    ));
+    let gen_razer = tracker.selection_generation();
+    assert!(gen_razer > gen_cl);
+    assert_eq!(tracker.selected_mouse(), Some(&razer_id));
+
+    let current_after_switch = VerifiedWirelessState {
+        requested_target: 125,
+        turbo_target: false,
+        selection_key: "desktop".to_string(),
+        detection_enabled: true,
+        selected_mouse: tracker.selected_mouse().cloned(),
+        selection_generation: gen_razer,
+    };
+    assert!(!can_use_verified_wireless_fast_path(
+        &VerifiedWirelessFastPathInput {
+            first_run: false,
+            force_usb_refresh: false,
+            was_verified_wireless: true,
+            was_paused: false,
+            settings_open: false,
+            display_or_session_inactive: false,
+            cached: Some(&cached),
+            current: &current_after_switch,
+            monitor_ready: true,
+            remaining_until_idle_ms: 9_000,
+            battery_polling_enabled: true,
+            battery_due: false,
+        }
+    ));
+
+    // Even switching back to CrazyLight before a check bumps selection_generation and invalidates
+    tracker.record_activity(cl_id.clone(), 2_500);
+    let gen_back = tracker.selection_generation();
+    assert!(gen_back > gen_razer);
+    let current_back = VerifiedWirelessState {
+        requested_target: 125,
+        turbo_target: false,
+        selection_key: "desktop".to_string(),
+        detection_enabled: true,
+        selected_mouse: tracker.selected_mouse().cloned(),
+        selection_generation: gen_back,
+    };
+    assert!(!can_use_verified_wireless_fast_path(
+        &VerifiedWirelessFastPathInput {
+            first_run: false,
+            force_usb_refresh: false,
+            was_verified_wireless: true,
+            was_paused: false,
+            settings_open: false,
+            display_or_session_inactive: false,
+            cached: Some(&cached),
+            current: &current_back,
+            monitor_ready: true,
+            remaining_until_idle_ms: 9_500,
+            battery_polling_enabled: true,
+            battery_due: false,
+        }
+    ));
+}
+
+#[test]
+fn unavailable_raw_input_monitor_never_causes_50ms_discovery_spin_after_idle_deadline() {
+    let policy = MouseIdlePolicy::new(0);
+    let now_ms = MOUSE_IDLE_MS + 60_000;
+    let remaining_idle = policy.remaining_until_idle_ms(0, now_ms);
+    assert_eq!(remaining_idle, 0);
+
+    let cl_id = classify_known_mouse(CRAZYLIGHT_VENDOR_ID, CRAZYLIGHT_WIRELESS_PID, None).unwrap();
+    let state = VerifiedWirelessState {
+        requested_target: 125,
+        turbo_target: false,
+        selection_key: "desktop".to_string(),
+        detection_enabled: true,
+        selected_mouse: Some(cl_id),
+        selection_generation: 1,
+    };
+
+    let batt_ms = WIRELESS_BACKGROUND_BATTERY_REFRESH_MS as u64;
+
+    // Raw Input registration failed (`monitor_ready == false`), battery polling enabled (5 min)
+    let wait_with_batt = WirelessWaitInput {
+        monitor_ready: false,
+        remaining_until_idle_ms: remaining_idle,
+        battery_polling_enabled: true,
+        remaining_until_battery_ms: batt_ms,
+        in_miss_grace: false,
+    };
+    assert_eq!(
+        compute_verified_wireless_wait(&wait_with_batt),
+        Some(Duration::from_millis(batt_ms))
+    );
+    assert!(!wireless_timeout_should_check(&wait_with_batt));
+    assert!(can_use_verified_wireless_fast_path(
+        &VerifiedWirelessFastPathInput {
+            first_run: false,
+            force_usb_refresh: false,
+            was_verified_wireless: true,
+            was_paused: false,
+            settings_open: false,
+            display_or_session_inactive: false,
+            cached: Some(&state),
+            current: &state,
+            monitor_ready: false,
+            remaining_until_idle_ms: remaining_idle,
+            battery_polling_enabled: true,
+            battery_due: false,
+        }
+    ));
+
+    // Raw Input unavailable AND background battery polling disabled -> pure infinite wait
+    let wait_no_batt = WirelessWaitInput {
+        monitor_ready: false,
+        remaining_until_idle_ms: remaining_idle,
+        battery_polling_enabled: false,
+        remaining_until_battery_ms: 0,
+        in_miss_grace: false,
+    };
+    assert_eq!(compute_verified_wireless_wait(&wait_no_batt), None);
+    assert!(!wireless_timeout_should_check(&wait_no_batt));
+
+    // When Raw Input IS ready, expired idle deadline properly triggers idle-pause entry
+    let wait_ready = WirelessWaitInput {
+        monitor_ready: true,
+        remaining_until_idle_ms: remaining_idle,
+        battery_polling_enabled: true,
+        remaining_until_battery_ms: batt_ms,
+        in_miss_grace: false,
+    };
+    assert!(wireless_timeout_should_check(&wait_ready));
+    assert!(!can_use_verified_wireless_fast_path(
+        &VerifiedWirelessFastPathInput {
+            first_run: false,
+            force_usb_refresh: false,
+            was_verified_wireless: true,
+            was_paused: false,
+            settings_open: false,
+            display_or_session_inactive: false,
+            cached: Some(&state),
+            current: &state,
+            monitor_ready: true,
+            remaining_until_idle_ms: remaining_idle,
+            battery_polling_enabled: true,
+            battery_due: false,
+        }
+    ));
+}
+
+#[cfg(windows)]
+#[test]
+fn raw_input_aligned_buffer_satisfies_alignment_on_stack_and_heap_paths() {
+    use razerautopollingrate::hardware::raw_input::AlignedRawInputBuffer;
+    use windows::Win32::UI::Input::RAWINPUT;
+
+    let align = std::mem::align_of::<RAWINPUT>();
+    let size = std::mem::size_of::<RAWINPUT>();
+    assert!(align >= 4);
+
+    let mut buf = AlignedRawInputBuffer::new();
+    // Stack path performs zero heap allocations and is properly aligned for RAWINPUT.
+    assert_eq!(buf.heap_capacity_bytes(), 0);
+    assert_eq!((buf.stack_ptr() as usize) % align, 0);
+    let (_, stack_bytes) = buf.stack_mut_bytes();
+    assert!(stack_bytes as usize >= size);
+
+    // Heap fallback handles odd sizes larger than stack capacity while preserving RAWINPUT alignment.
+    let odd_req = stack_bytes as usize + 37;
+    let (_, heap_bytes) = buf.ensure_heap_bytes(odd_req);
+    assert!(heap_bytes as usize >= odd_req);
+    assert!(buf.heap_capacity_bytes() >= odd_req);
+    assert_eq!((buf.heap_ptr() as usize) % align, 0);
+}
+
+#[test]
+fn inactive_screen_stops_rechecks_after_settled_check_and_bounds_failed_retries() {
+    let interval = std::time::Duration::from_millis(1500);
+
+    // Lock / display-off transition: before the transition check runs, nothing is scheduled
+    // (the lock event itself triggers that check).
+    let mut checks = InactiveScreenChecks::default();
+    assert!(!checks.retry_pending());
+    assert_eq!(checks.next_wait(interval), None);
+
+    // Razer (or any backend) lands on the inactive rate: no further rechecks until unlock.
+    checks.record(true);
+    assert!(checks.is_settled());
+    assert!(!checks.retry_pending());
+    assert_eq!(checks.next_wait(interval), None);
+
+    // A failing transition check is retried at the normal interval, at most
+    // INACTIVE_SCREEN_MAX_CHECK_ATTEMPTS checks in total, then the worker sleeps.
+    checks.reset();
+    for attempt in 1..INACTIVE_SCREEN_MAX_CHECK_ATTEMPTS {
+        checks.record(false);
+        assert!(
+            checks.retry_pending(),
+            "attempt {attempt} must allow a retry"
+        );
+        assert_eq!(checks.next_wait(interval), Some(interval));
+    }
+    checks.record(false);
+    assert!(!checks.retry_pending());
+    assert_eq!(checks.next_wait(interval), None);
+
+    // A retry that succeeds settles immediately.
+    checks.reset();
+    checks.record(false);
+    checks.record(true);
+    assert!(checks.is_settled());
+    assert_eq!(checks.next_wait(interval), None);
+
+    // A later event-driven check (USB change while locked) that fails re-opens a bounded retry,
+    // and unlock / resume / device changes re-arm a fresh budget via reset().
+    checks.record(false);
+    assert!(checks.retry_pending());
+    checks.reset();
+    assert_eq!(checks, InactiveScreenChecks::default());
 }

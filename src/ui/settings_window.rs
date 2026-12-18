@@ -1227,6 +1227,40 @@ impl SettingsWindowContent {
                     }
                 });
             });
+
+            ui.add_space(12.0);
+
+            // Row 5: Battery status card
+            card_frame().show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(full_inner_w);
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.label(
+                        RichText::new("Battery status")
+                            .strong()
+                            .size(13.5)
+                            .color(palette.text_primary),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Check wireless mouse battery every 5 minutes in the background for the tray icon and tooltip. Turning this off eliminates background wireless battery queries; wired charging status and open-Settings reads still work.",
+                        )
+                        .size(12.0)
+                        .color(palette.text_muted),
+                    );
+                    ui.add_space(4.0);
+                    if razer_checkbox(
+                        ui,
+                        palette,
+                        &mut self.settings.background_battery_polling,
+                        "Poll wireless battery in the background (every 5 minutes)",
+                    )
+                    .changed()
+                    {
+                        changed = true;
+                    }
+                });
+            });
         });
 
         if changed_auto_detect {

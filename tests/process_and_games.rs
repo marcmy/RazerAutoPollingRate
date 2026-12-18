@@ -12,8 +12,8 @@ use razerautopollingrate::games::libraries::{
     scan_library_games, DirEntryInfo, DiscoveryEnv, GameLibrary, LibraryFs, DEFAULT_MAX_DEPTH,
 };
 use razerautopollingrate::process::discovery::{
-    get_process_info_by_pid, get_running_processes, parse_tasklist_csv, ForegroundMissCache,
-    FOREGROUND_MISS_GRACE_MS,
+    get_process_info_by_pid, get_running_processes, is_foreground_observation_certain,
+    parse_tasklist_csv, ForegroundMissCache, FOREGROUND_MISS_GRACE_MS,
 };
 use razerautopollingrate::process::matching::{
     select_configured_polling_rate, select_foreground_polling_rate, select_target_polling_rate,
@@ -755,4 +755,66 @@ fn game_activity_distinguishes_exact_steam_ea_ambiguous_hidden_and_unrelated() {
         get_game_activity(&steam, &disabled, &both),
         GameActivityState::Inactive
     );
+}
+
+#[test]
+fn foreground_miss_cache_reports_miss_grace_state_accurately() {
+    let mut cache = ForegroundMissCache::with_grace_ms(5000);
+    assert!(!cache.is_in_miss_grace());
+
+    let apex = ProcessInfo::new("r5apex_dx12.exe", Some("C:\\Apex\\r5apex_dx12.exe".into()));
+    assert_eq!(cache.update(Some(apex.clone()), 1000), Some(apex.clone()));
+    assert!(!cache.is_in_miss_grace());
+
+    // Transient None enters miss grace and preserves previous process
+    assert_eq!(cache.update(None, 2000), Some(apex.clone()));
+    assert!(cache.is_in_miss_grace());
+
+    // Still in miss grace before 5000 ms elapsed
+    assert_eq!(cache.update(None, 6999), Some(apex.clone()));
+    assert!(cache.is_in_miss_grace());
+
+    // After grace expires, cache clears and leaves miss grace
+    assert_eq!(cache.update(None, 7000), None);
+    assert!(!cache.is_in_miss_grace());
+
+    // Re-enter miss grace, then recover immediately on a new foreground window
+    assert_eq!(cache.update(Some(apex.clone()), 8000), Some(apex));
+    assert!(cache.update(None, 8100).is_some());
+    assert!(cache.is_in_miss_grace());
+    let edge = ProcessInfo::new("msedge.exe", Some("C:\\Edge\\msedge.exe".into()));
+    assert_eq!(cache.update(Some(edge.clone()), 8200), Some(edge));
+    assert!(!cache.is_in_miss_grace());
+
+    // clear() resets miss grace
+    assert!(cache.update(None, 8300).is_some());
+    assert!(cache.is_in_miss_grace());
+    cache.clear();
+    assert!(!cache.is_in_miss_grace());
+}
+
+#[test]
+fn foreground_observation_certainty_requires_matching_resolved_hwnd() {
+    // Exact EVENT_SYSTEM_FOREGROUND HWND match with clean resolution -> certain (no settle timer)
+    assert!(is_foreground_observation_certain(
+        0x1234,
+        Some(0x1234),
+        true
+    ));
+    // Mismatched HWND during fullscreen transition -> uncertain (schedule settle check)
+    assert!(!is_foreground_observation_certain(
+        0x1234,
+        Some(0x5678),
+        true
+    ));
+    // Non-EVENT_SYSTEM_FOREGROUND event (expected_fg_hwnd = None) -> uncertain
+    assert!(!is_foreground_observation_certain(0x1234, None, true));
+    assert!(!is_foreground_observation_certain(0x1234, Some(0), true));
+    // Unresolved or null actual foreground HWND -> uncertain
+    assert!(!is_foreground_observation_certain(
+        0x1234,
+        Some(0x1234),
+        false
+    ));
+    assert!(!is_foreground_observation_certain(0, Some(0x1234), true));
 }

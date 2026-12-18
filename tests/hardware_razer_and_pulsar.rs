@@ -747,8 +747,12 @@ fn pulsar_wired_clamping_read_only_offline_battery_stale_skip_and_turbo_writes()
     // 1. Wired 0x3414 clamps 4000 (0x20) -> 1000 Hz, refuses writes even if requested
     {
         let mut s = hid_state.lock().unwrap();
-        s.input_replies
-            .push_back(nordic_reply(CMD_READ_MEMORY, 0x0000, 1, &[0x20]));
+        s.input_replies.push_back(nordic_reply(
+            CMD_READ_MEMORY,
+            0x0000,
+            2,
+            &[0x20, value_complement(0x20)],
+        ));
     }
     let mut wired_1k = PulsarCrazyLightBackend::new(
         &hid,
@@ -771,8 +775,12 @@ fn pulsar_wired_clamping_read_only_offline_battery_stale_skip_and_turbo_writes()
     // 2. Wired 0x3524 preserves 4000 Hz, skips unsolicited 0x0A during battery read
     {
         let mut s = hid_state.lock().unwrap();
-        s.input_replies
-            .push_back(nordic_reply(CMD_READ_MEMORY, 0x0000, 1, &[0x20]));
+        s.input_replies.push_back(nordic_reply(
+            CMD_READ_MEMORY,
+            0x0000,
+            2,
+            &[0x20, value_complement(0x20)],
+        ));
         s.input_replies.push_back(nordic_reply(0x0A, 0, 1, &[0])); // stale unsolicited!
         s.input_replies.push_back(vec![
             8, 3, 0, 0, 0, 1, 1, 196, 203, 27, 0, 0, 0, 0, 0, 0, 158,
@@ -808,8 +816,12 @@ fn pulsar_wired_clamping_read_only_offline_battery_stale_skip_and_turbo_writes()
         // set_polling_rate(8000): write ACK + readback 0x40
         s.input_replies
             .push_back(nordic_reply(CMD_WRITE_MEMORY, 0x0000, 2, &[0x40, 0x15]));
-        s.input_replies
-            .push_back(nordic_reply(CMD_READ_MEMORY, 0x0000, 1, &[0x40]));
+        s.input_replies.push_back(nordic_reply(
+            CMD_READ_MEMORY,
+            0x0000,
+            2,
+            &[0x40, value_complement(0x40)],
+        ));
         // set_turbo_mode(true, 1): profile=0(1), write ACK, readback [1,0x54], profile=0(1)
         s.input_replies
             .push_back(nordic_reply(CMD_GET_ACTIVE_PROFILE, 0, 1, &[0]));
@@ -1060,4 +1072,125 @@ fn write_validator_restores_on_success_or_error_and_refuses_restore_on_profile_d
     assert!(err3.to_ascii_lowercase().contains("refusing to restore"));
     assert_eq!(b3.writes, vec![8000]); // second write NOT issued!
     assert!(b3.closed);
+}
+
+#[test]
+fn pulsar_read_memory_skips_foreign_read_reply_for_different_address() {
+    let hid_state = Arc::new(Mutex::new(MockHidState::new()));
+    {
+        let mut s = hid_state.lock().unwrap();
+        let path = "col05-5406".to_string();
+        s.devices.push(HidDeviceInfo {
+            vendor_id: CRAZYLIGHT_VENDOR_ID,
+            product_id: CRAZYLIGHT_WIRELESS_PID,
+            path: path.clone(),
+            interface: Some(1),
+            usage_page: 0xFF05,
+            usage: 0x01,
+            serial_number: None,
+            product_name: None,
+        });
+        s.caps.insert(
+            path,
+            HidCaps {
+                usage_page: 0xFF05,
+                usage: 0x01,
+                input_report_byte_length: 17,
+                output_report_byte_length: 17,
+                feature_report_byte_length: 0,
+            },
+        );
+        // Foreign CMD_READ_MEMORY reply for address 0x00B5 (e.g. from Bibimbap) arrives first,
+        // followed by our actual CMD_READ_MEMORY reply for address 0x0000 (4000 Hz = 0x20).
+        s.input_replies
+            .push_back(nordic_reply(CMD_READ_MEMORY, 0x00B5, 2, &[0x01, 0x54]));
+        s.input_replies.push_back(nordic_reply(
+            CMD_READ_MEMORY,
+            0x0000,
+            2,
+            &[0x20, value_complement(0x20)],
+        ));
+    }
+
+    let hid = MockHidPlatform::new(Arc::clone(&hid_state));
+    let cache = Arc::new(CrazyLightDiscoveryCache::new());
+    let mut backend =
+        PulsarCrazyLightBackend::new(&hid, cache, Some(CRAZYLIGHT_WIRELESS_PID), None, true)
+            .unwrap();
+    backend.discover().unwrap();
+    backend.open().unwrap();
+    assert_eq!(backend.get_polling_rate().unwrap(), 4000);
+    backend.close();
+}
+
+#[test]
+fn pulsar_get_polling_rate_reads_two_bytes_for_bibimbap_sync() {
+    let hid_state = Arc::new(Mutex::new(MockHidState::new()));
+    {
+        let mut s = hid_state.lock().unwrap();
+        let path = "col05-5406".to_string();
+        s.devices.push(HidDeviceInfo {
+            vendor_id: CRAZYLIGHT_VENDOR_ID,
+            product_id: CRAZYLIGHT_WIRELESS_PID,
+            path: path.clone(),
+            interface: Some(1),
+            usage_page: 0xFF05,
+            usage: 0x01,
+            serial_number: None,
+            product_name: None,
+        });
+        s.caps.insert(
+            path,
+            HidCaps {
+                usage_page: 0xFF05,
+                usage: 0x01,
+                input_report_byte_length: 17,
+                output_report_byte_length: 17,
+                feature_report_byte_length: 0,
+            },
+        );
+        // 1) Initial get_polling_rate() -> 125 Hz (0x08)
+        s.input_replies.push_back(nordic_reply(
+            CMD_READ_MEMORY,
+            0x0000,
+            2,
+            &[0x08, value_complement(0x08)],
+        ));
+        // 2) set_polling_rate(4000): write ACK + 2-byte readback 4000 Hz (0x20)
+        s.input_replies.push_back(nordic_reply(
+            CMD_WRITE_MEMORY,
+            0x0000,
+            2,
+            &[0x20, value_complement(0x20)],
+        ));
+        s.input_replies.push_back(nordic_reply(
+            CMD_READ_MEMORY,
+            0x0000,
+            2,
+            &[0x20, value_complement(0x20)],
+        ));
+    }
+
+    let hid = MockHidPlatform::new(Arc::clone(&hid_state));
+    let cache = Arc::new(CrazyLightDiscoveryCache::new());
+    let mut backend =
+        PulsarCrazyLightBackend::new(&hid, cache, Some(CRAZYLIGHT_WIRELESS_PID), None, true)
+            .unwrap();
+    backend.discover().unwrap();
+    backend.open().unwrap();
+    assert_eq!(backend.get_polling_rate().unwrap(), 125);
+    assert_eq!(backend.set_polling_rate(4000).unwrap(), 4000);
+    backend.close();
+
+    let s = hid_state.lock().unwrap();
+    let rate_reads: Vec<&Vec<u8>> = s
+        .output_sends
+        .iter()
+        .map(|(_, pkt)| pkt)
+        .filter(|pkt| pkt[1] == CMD_READ_MEMORY && pkt[3] == 0x00 && pkt[4] == 0x00)
+        .collect();
+    assert_eq!(rate_reads.len(), 2);
+    for pkt in rate_reads {
+        assert_eq!(pkt[5], 2, "polling-rate read must request 2 bytes");
+    }
 }

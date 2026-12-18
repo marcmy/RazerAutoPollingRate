@@ -13,6 +13,7 @@ pub struct MouseActivityTracker {
     presentation_suppressed: HashSet<String>,
     raw_input_ready: bool,
     connection_generation: u64,
+    selection_generation: u64,
 }
 
 impl MouseActivityTracker {
@@ -35,8 +36,30 @@ impl MouseActivityTracker {
         self.connection_generation
     }
 
+    pub fn selection_generation(&self) -> u64 {
+        self.selection_generation
+    }
+
     pub fn selected_mouse(&self) -> Option<&MouseIdentity> {
         self.selected_mouse.as_ref()
+    }
+
+    fn set_selected_mouse(&mut self, next: MouseIdentity) {
+        let changed = self
+            .selected_mouse
+            .as_ref()
+            .map(|prev| !prev.same_known_mouse(&next))
+            .unwrap_or(true);
+        if changed {
+            self.selection_generation = self.selection_generation.saturating_add(1);
+            self.selected_mouse = Some(next);
+        } else if self
+            .selected_mouse
+            .as_ref()
+            .is_some_and(|prev| prev.serial_number.is_none() && next.serial_number.is_some())
+        {
+            self.selected_mouse = Some(next);
+        }
     }
 
     pub fn get_last_activity(&self, mouse: Option<&MouseIdentity>) -> u64 {
@@ -97,7 +120,7 @@ impl MouseActivityTracker {
     pub fn record_activity(&mut self, mouse: MouseIdentity, now_ms: u64) -> bool {
         self.last_activity.insert(mouse.key(), now_ms);
         self.clear_suppression_for(&mouse);
-        self.selected_mouse = Some(mouse);
+        self.set_selected_mouse(mouse);
         true
     }
 
@@ -158,16 +181,16 @@ impl MouseActivityTracker {
                     .iter()
                     .find(|m| is_wired_crazylight(m.vendor_id, m.product_id))
                 {
-                    self.selected_mouse = Some(wired.clone());
-                    return Some(wired.clone());
+                    self.set_selected_mouse(wired.clone());
+                    return self.selected_mouse.clone();
                 }
                 if is_wired_crazylight(selected.vendor_id, selected.product_id) {
                     if let Some(wireless) = available
                         .iter()
                         .find(|m| is_wireless_crazylight(m.vendor_id, m.product_id))
                     {
-                        self.selected_mouse = Some(wireless.clone());
-                        return Some(wireless.clone());
+                        self.set_selected_mouse(wireless.clone());
+                        return self.selected_mouse.clone();
                     }
                 }
             }
@@ -195,8 +218,8 @@ impl MouseActivityTracker {
             .or_else(|| available.into_iter().next());
 
         if let Some(m) = chosen {
-            self.selected_mouse = Some(m.clone());
-            Some(m)
+            self.set_selected_mouse(m);
+            self.selected_mouse.clone()
         } else {
             None
         }

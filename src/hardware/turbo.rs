@@ -25,8 +25,16 @@ pub fn apply_turbo_mode(
     selection: &PollingSelection,
     detection_enabled: bool,
 ) -> Result<Option<bool>, BackendError> {
+    apply_turbo_mode_with_profile(backend, selection, detection_enabled).map(|(state, _)| state)
+}
+
+pub fn apply_turbo_mode_with_profile(
+    backend: &mut dyn MouseBackend,
+    selection: &PollingSelection,
+    detection_enabled: bool,
+) -> Result<(Option<bool>, Option<u8>), BackendError> {
     if !supports_turbo_mode(backend) {
-        return Ok(None);
+        return Ok((None, None));
     }
 
     let target = desired_turbo_target(selection, detection_enabled);
@@ -39,8 +47,8 @@ pub fn apply_turbo_mode(
         )));
     }
     if current == target {
-        return Ok(Some(current));
+        return Ok((Some(current), Some(profile_after)));
     }
     let updated = backend.set_turbo_mode(target, profile_after)?;
-    Ok(Some(updated))
+    Ok((Some(updated), Some(profile_after)))
 }
