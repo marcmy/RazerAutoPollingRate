@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use razerautopollingrate::hardware::scan::{ScanCollection, ScanTarget};
 use razerautopollingrate::hardware::win_hid::{
@@ -13,12 +13,26 @@ use razerautopollingrate::hardware::win_hid::{
     HidPlatform,
 };
 
+#[derive(Clone)]
+struct ScriptedOutput {
+    request_prefix: Vec<u8>,
+    /// The only path that can read the replies. `None` lets any input handle read them.
+    from: Option<String>,
+    replies: Vec<Vec<u8>>,
+}
+
+struct QueuedInput {
+    ready: Instant,
+    from: Option<String>,
+    report: Vec<u8>,
+}
+
 #[derive(Default)]
 struct State {
     feature_replies: Vec<(Vec<u8>, Vec<u8>)>,
-    output_replies: Vec<(Vec<u8>, Vec<Vec<u8>>)>,
+    output_replies: Vec<ScriptedOutput>,
     pending_feature: Option<Vec<u8>>,
-    input_queue: VecDeque<Vec<u8>>,
+    input_queue: VecDeque<QueuedInput>,
     sent: Vec<Vec<u8>>,
     written: Vec<Vec<u8>>,
     legacy_sent: Vec<Vec<u8>>,
@@ -30,6 +44,7 @@ struct State {
     read_fail_codes: Vec<(String, u32)>,
     send_fail_code: Option<u32>,
     silent_sends: usize,
+    reply_delay: Duration,
 }
 
 impl State {
@@ -74,10 +89,17 @@ impl State {
         let scripted = self
             .output_replies
             .iter()
-            .find(|(prefix, _)| report.starts_with(prefix))
-            .map(|(_, replies)| replies.clone());
-        if let Some(replies) = scripted {
-            self.input_queue.extend(replies);
+            .find(|o| report.starts_with(&o.request_prefix))
+            .cloned();
+        if let Some(output) = scripted {
+            let ready = Instant::now() + self.reply_delay;
+            for report in output.replies {
+                self.input_queue.push_back(QueuedInput {
+                    ready,
+                    from: output.from.clone(),
+                    report,
+                });
+            }
         }
     }
 }
@@ -112,8 +134,26 @@ impl ScriptedHid {
     /// After an output report starting with `request_prefix` is sent, `replies` are queued for
     /// input handles to read.
     pub fn on_output(&self, request_prefix: &[u8], replies: Vec<Vec<u8>>) {
+        self.script_output(None, request_prefix, replies);
+    }
+
+    /// Like `on_output`, but only input handles opened on `path` read the replies.
+    pub fn on_output_from(&self, path: &str, request_prefix: &[u8], replies: Vec<Vec<u8>>) {
+        self.script_output(Some(path.to_string()), request_prefix, replies);
+    }
+
+    fn script_output(&self, from: Option<String>, request_prefix: &[u8], replies: Vec<Vec<u8>>) {
         let mut s = self.state.lock().unwrap();
-        s.output_replies.push((request_prefix.to_vec(), replies));
+        s.output_replies.push(ScriptedOutput {
+            request_prefix: request_prefix.to_vec(),
+            from,
+            replies,
+        });
+    }
+
+    /// Replies to later output reports arrive this long after the report was sent.
+    pub fn delay_replies(&self, delay: Duration) {
+        self.state.lock().unwrap().reply_delay = delay;
     }
 
     /// Forgets every scripted output reply, so a request can be scripted again.
@@ -203,12 +243,18 @@ impl HidInputHandle for ScriptedInput {
         let mut s = self.state.lock().unwrap();
         s.failure("HID ReadFile failed")?;
         State::path_failure(&s.read_fail_codes, &self.path, "HID ReadFile failed")?;
-        let Some(reply) = s.input_queue.pop_front() else {
+        let now = Instant::now();
+        let next = s
+            .input_queue
+            .iter()
+            .position(|q| q.ready <= now && q.from.as_ref().is_none_or(|path| *path == self.path));
+        let Some(reply) = next.and_then(|i| s.input_queue.remove(i)) else {
             // A real read waits this long before it times out.
             drop(s);
             std::thread::sleep(Duration::from_millis(u64::from(timeout_ms)));
             return Err(HidError::Timeout(timeout_ms));
         };
+        let reply = reply.report;
         let n = reply.len().min(buf.len());
         buf[..n].copy_from_slice(&reply[..n]);
         Ok(n)

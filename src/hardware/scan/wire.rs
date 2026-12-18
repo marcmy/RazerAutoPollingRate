@@ -3,7 +3,7 @@
 //! Some mouse chips enter firmware-update mode on a wrong byte, so every request is compared with
 //! a fixed allowlist of known read commands before any handle is opened. Anything else is refused.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -160,6 +160,15 @@ fn io_error(error: HidError, wrap: fn(String) -> ScanIoError) -> ScanIoError {
     }
 }
 
+/// Sends whose replies may still arrive.
+#[derive(Default)]
+struct Pending {
+    /// From earlier exchanges.
+    earlier: usize,
+    /// From the current one.
+    sent: usize,
+}
+
 struct Listener {
     input: Box<dyn HidInputHandle>,
     buf: Vec<u8>,
@@ -174,6 +183,10 @@ pub struct GuardedIo<'a> {
     learned: HashMap<(String, u8, u16), u8>,
     /// HID++ sends not answered yet, by (path, the three bytes a reply echoes).
     unanswered: HashMap<(String, [u8; 3]), usize>,
+    /// HID++ devices, by (path, device index), that can no longer be asked anything. A reply to
+    /// a feature lookup does not name the feature, so once a lookup has gone unanswered, its late
+    /// reply could be taken for the next one's and teach a wrong index.
+    untrusted: HashSet<(String, u8)>,
 }
 
 impl<'a> GuardedIo<'a> {
@@ -184,6 +197,7 @@ impl<'a> GuardedIo<'a> {
             cancel,
             learned: HashMap::new(),
             unanswered: HashMap::new(),
+            untrusted: HashSet::new(),
         }
     }
 
@@ -239,11 +253,22 @@ impl<'a> GuardedIo<'a> {
             return Err(ScanIoError::NotAllowed);
         }
         self.check_command(col, ReportKind::Output, request)?;
-        self.exchange(col, request, timeout, &mut 0, accept)
+        self.exchange(
+            col,
+            request,
+            timeout,
+            &|_| true,
+            &mut Pending::default(),
+            accept,
+        )
     }
 
     /// Calls one allowed function of a Logitech HID++ 2.0 feature. The feature's index must have
     /// been learned first, by asking the root feature (ID 0, function 0) for it.
+    ///
+    /// If such a lookup is sent but gets no answer, or contradicts an earlier one, every later
+    /// request to the same collection and device index is `NotAllowed`. An error reply is an
+    /// answer.
     pub fn hidpp_request(
         &mut self,
         col: &ScanCollection,
@@ -263,6 +288,10 @@ impl<'a> GuardedIo<'a> {
         {
             return Err(ScanIoError::NotAllowed);
         }
+        let device = (col.path.clone(), device_index);
+        if self.untrusted.contains(&device) {
+            return Err(ScanIoError::NotAllowed);
+        }
         let feature_index = if feature_id == HIDPP_ROOT {
             0
         } else {
@@ -280,11 +309,26 @@ impl<'a> GuardedIo<'a> {
         request[4..7].copy_from_slice(&params);
 
         let key = (col.path.clone(), [request[1], request[2], request[3]]);
-        let mut unanswered = self.unanswered.remove(&key).unwrap_or(0);
-        let result = self.exchange(col, &request, HIDPP_TIMEOUT, &mut unanswered, &mut |r| {
-            hidpp_reply(&request, r).is_some()
-        });
-        self.unanswered.insert(key, unanswered);
+        let mut pending = Pending {
+            earlier: self.unanswered.remove(&key).unwrap_or(0),
+            sent: 0,
+        };
+        // Another interface of the same mouse can speak HID++ too, and its replies look the same.
+        // Errors can come from the asked interface's short-report collection.
+        let listen_on = |c: &ScanCollection| c.interface == col.interface;
+        let result = self.exchange(
+            col,
+            &request,
+            HIDPP_TIMEOUT,
+            &listen_on,
+            &mut pending,
+            &mut |r| hidpp_reply(&request, r).is_some(),
+        );
+        self.unanswered.insert(key, pending.earlier + pending.sent);
+        let is_lookup = (feature_id, function) == (HIDPP_ROOT, HIDPP_GET_FEATURE);
+        if is_lookup && result.is_err() && pending.sent > 0 {
+            self.untrusted.insert(device);
+        }
 
         let payload = match hidpp_reply(&request, &result?) {
             Some(Ok(payload)) => payload,
@@ -293,7 +337,7 @@ impl<'a> GuardedIo<'a> {
             }
             None => return Err(ScanIoError::NoReply),
         };
-        if (feature_id, function) == (HIDPP_ROOT, HIDPP_GET_FEATURE) {
+        if is_lookup {
             let found = u16::from_be_bytes([params[0], params[1]]);
             self.learn(&col.path, device_index, found, payload[0])?;
         }
@@ -314,11 +358,13 @@ impl<'a> GuardedIo<'a> {
         if !(1..0x80).contains(&index) {
             return Ok(());
         }
-        // No two features share an index, so one of the two answers is wrong. Trust neither.
-        let before = self.learned.len();
-        self.learned
-            .retain(|(p, d, _), known| !(p == path && *d == device_index && *known == index));
-        if self.learned.len() != before {
+        // No two features share an index, so one of the two answers was a late one.
+        let taken = self
+            .learned
+            .iter()
+            .any(|((p, d, _), &known)| p == path && *d == device_index && known == index);
+        if taken {
+            self.untrusted.insert((path.to_string(), device_index));
             return Err(ScanIoError::Transport(format!(
                 "HID++ index {index} was given for two features"
             )));
@@ -370,33 +416,35 @@ impl<'a> GuardedIo<'a> {
 
     /// Sends a request that has already been checked, and waits for its reply.
     ///
-    /// `unanswered` counts earlier sends whose replies may still arrive and would pass `accept`.
-    /// They are waited for and thrown away before sending. On return it counts this call's too.
+    /// Replies come from the collections `listen_on` picks. Late replies to the `pending` earlier
+    /// sends would pass `accept`, so they are waited for and thrown away before sending.
     fn exchange(
         &self,
         col: &ScanCollection,
         request: &[u8],
         timeout: Duration,
-        unanswered: &mut usize,
+        listen_on: &dyn Fn(&ScanCollection) -> bool,
+        pending: &mut Pending,
         accept: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Result<Vec<u8>, ScanIoError> {
-        let mut listeners = self.open_listeners()?;
-        while *unanswered > 0 {
-            match self.listen(&mut listeners, timeout, accept)? {
-                Some(_) => *unanswered -= 1,
-                None => *unanswered = 0,
+        let mut listeners = self.open_listeners(listen_on)?;
+        while pending.earlier > 0 {
+            // A slow mouse's replies come one try apart, so waiting one try could just miss them.
+            match self.listen(&mut listeners, timeout * 2, accept)? {
+                Some(_) => pending.earlier -= 1,
+                None => pending.earlier = 0,
             }
         }
         for _ in 0..MAX_TRIES {
             self.check_cancel()?;
-            *unanswered += 1;
+            pending.sent += 1;
             match self.send(&col.path, request) {
                 // A write that timed out may still have reached the mouse.
                 Ok(()) | Err(HidError::Timeout(_)) => {}
                 Err(e) => return Err(io_error(e, ScanIoError::Transport)),
             }
             if let Some(reply) = self.listen(&mut listeners, timeout, accept)? {
-                *unanswered -= 1;
+                pending.sent -= 1;
                 return Ok(reply);
             }
         }
@@ -413,12 +461,15 @@ impl<'a> GuardedIo<'a> {
         }
     }
 
-    /// Opens the target's vendor-specific collections for input, never its mouse or keyboard ones.
-    fn open_listeners(&self) -> Result<Vec<Listener>, ScanIoError> {
+    /// Opens the collections `listen_on` picks for input, but never a mouse or keyboard one.
+    fn open_listeners(
+        &self,
+        listen_on: &dyn Fn(&ScanCollection) -> bool,
+    ) -> Result<Vec<Listener>, ScanIoError> {
         let mut listeners = Vec::new();
         let mut failure = ScanIoError::Open("No vendor-specific input to listen on".to_string());
         for col in &self.target.collections {
-            if !col.is_vendor_specific() || col.input_len == 0 {
+            if !col.is_vendor_specific() || !listen_on(col) || col.input_len == 0 {
                 continue;
             }
             self.check_cancel()?;

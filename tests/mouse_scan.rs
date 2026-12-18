@@ -1400,3 +1400,186 @@ fn two_features_claiming_one_index_are_both_refused() {
         );
     }
 }
+
+/// Every kind of request to `device` on `col` is refused without touching the mouse.
+fn assert_hidpp_ended(hid: &ScriptedHid, io: &mut GuardedIo<'_>, col: &ScanCollection, device: u8) {
+    let before = (hid.sent().len(), hid.opened().len());
+    assert_eq!(
+        lookup(io, col, device, 0x8060),
+        Err(ScanIoError::NotAllowed)
+    );
+    for (feature, function, params) in [
+        (0x0000, 1, [0, 0, 0x5A]),
+        (0x0001, 0, [0; 3]),
+        (0x8060, 1, [0; 3]),
+    ] {
+        assert_eq!(
+            io.hidpp_request(col, device, feature, function, params),
+            Err(ScanIoError::NotAllowed)
+        );
+    }
+    assert_eq!((hid.sent().len(), hid.opened().len()), before);
+}
+
+/// `wire_target` for Logitech with a second HID++ collection on interface 2 (index 2).
+fn two_interface_logitech() -> ScanTarget {
+    let mut t = wire_target(0x046D, 0xC094);
+    let mut second = t.collections[1].clone();
+    second.path = mouse_path(0x046D, 0xC094, 2, "7&1");
+    second.interface = Some(2);
+    t.collections.push(second);
+    t
+}
+
+#[test]
+fn unanswered_lookup_ends_hidpp_for_that_device_index_only() {
+    let t = two_interface_logitech();
+    let (col, other_col) = (&t.collections[1], &t.collections[2]);
+    let hid = fake(&t);
+    on_lookup(&hid, 1, 0x0001, vec![hidpp(1, 0, 0x0B, &[3])]);
+    let mut io = guarded(&hid, &t);
+    lookup(&mut io, col, 1, 0x0001).unwrap();
+
+    hid.stay_silent_for(3);
+    assert_eq!(lookup(&mut io, col, 1, 0x0005), Err(ScanIoError::NoReply));
+    // A late answer to 0x0005 would be read as the answer to this lookup.
+    on_lookup(&hid, 1, 0x8060, vec![hidpp(1, 0, 0x0B, &[4])]);
+    assert_hidpp_ended(&hid, &mut io, col, 1);
+
+    on_lookup(&hid, 2, 0x8060, vec![hidpp(2, 0, 0x0B, &[9])]);
+    assert_eq!(lookup(&mut io, col, 2, 0x8060).unwrap()[0], 9);
+    assert_eq!(lookup(&mut io, other_col, 1, 0x8060).unwrap()[0], 4);
+}
+
+#[test]
+fn lookup_that_fails_after_a_send_ends_hidpp_for_that_device_index() {
+    let t = wire_target(0x046D, 0xC094);
+    let col = &t.collections[1];
+
+    // The send itself failed, so it is not known whether the mouse got it.
+    let hid = fake(&t);
+    hid.fail_send_with(5);
+    let mut io = guarded(&hid, &t);
+    assert!(matches!(
+        lookup(&mut io, col, 1, 0x0005),
+        Err(ScanIoError::Transport(_))
+    ));
+    assert_hidpp_ended(&hid, &mut io, col, 1);
+
+    // Listening failed after the send.
+    let hid = fake(&t);
+    hid.fail_read_with(&col.path, 5);
+    let mut io = guarded(&hid, &t);
+    assert!(matches!(
+        lookup(&mut io, col, 1, 0x0005),
+        Err(ScanIoError::Transport(_))
+    ));
+    assert_hidpp_ended(&hid, &mut io, col, 1);
+
+    // Cancelled while waiting.
+    let hid = fake(&t);
+    let cancel = CancelFlag::default();
+    let mut io = GuardedIo::new(&hid, &t, cancel.clone());
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        cancel.cancel();
+    });
+    assert_eq!(lookup(&mut io, col, 1, 0x0005), Err(ScanIoError::Cancelled));
+    canceller.join().unwrap();
+    assert_eq!(hid.sent().len(), 1);
+    assert_hidpp_ended(&hid, &mut io, col, 1);
+
+    // Nothing was sent, so no late answer can exist.
+    let hid = fake(&t);
+    hid.fail_open_with(&col.path, 5);
+    let mut io = guarded(&hid, &t);
+    for _ in 0..2 {
+        assert!(matches!(
+            lookup(&mut io, col, 1, 0x0005),
+            Err(ScanIoError::Open(_))
+        ));
+    }
+}
+
+#[test]
+fn error_replies_and_unanswered_pings_do_not_block_later_lookups() {
+    let t = wire_target(0x046D, 0xC094);
+    let col = &t.collections[1];
+    let hid = fake(&t);
+    on_lookup(&hid, 1, 0x0005, vec![hidpp(1, 0xFF, 0x00, &[0x0B, 0x05])]);
+    on_lookup(&hid, 1, 0x8060, vec![hidpp(1, 0, 0x0B, &[9])]);
+    let mut io = guarded(&hid, &t);
+
+    assert_eq!(
+        io.hidpp_request(col, 1, 0x0000, 1, [0, 0, 0x5A]),
+        Err(ScanIoError::NoReply)
+    );
+    assert!(matches!(
+        lookup(&mut io, col, 1, 0x0005),
+        Err(ScanIoError::Transport(_))
+    ));
+    assert_eq!(lookup(&mut io, col, 1, 0x8060).unwrap()[0], 9);
+}
+
+#[test]
+fn contradicting_lookups_end_hidpp_for_that_device_index() {
+    // One of the two answers was late, so the real answer may still be on its way.
+    let t = wire_target(0x046D, 0xC094);
+    let col = &t.collections[1];
+    let hid = fake(&t);
+    for feature in [0x0001, 0x0005] {
+        on_lookup(&hid, 1, feature, vec![hidpp(1, 0, 0x0B, &[3])]);
+    }
+    on_lookup(&hid, 1, 0x8060, vec![hidpp(1, 0, 0x0B, &[4])]);
+    let mut io = guarded(&hid, &t);
+    lookup(&mut io, col, 1, 0x0001).unwrap();
+    assert!(matches!(
+        lookup(&mut io, col, 1, 0x0005),
+        Err(ScanIoError::Transport(_))
+    ));
+    assert_hidpp_ended(&hid, &mut io, col, 1);
+}
+
+/// A mouse that takes longer than one try to answer also answers the retry, one try later.
+#[test]
+fn slow_mouse_answers_are_not_mixed_up() {
+    let t = wire_target(0x046D, 0xC094);
+    let col = &t.collections[1];
+    let hid = fake(&t);
+    hid.delay_replies(Duration::from_millis(700));
+    on_lookup(&hid, 1, 0x0001, vec![hidpp(1, 0, 0x0B, &[3])]);
+    on_lookup(&hid, 1, 0x8060, vec![hidpp(1, 0, 0x0B, &[9])]);
+    let mut io = guarded(&hid, &t);
+
+    assert_eq!(lookup(&mut io, col, 1, 0x0001).unwrap()[0], 3);
+    assert_eq!(lookup(&mut io, col, 1, 0x8060).unwrap()[0], 9);
+}
+
+/// Two interfaces can both speak HID++ with the same device indexes. Their replies look alike.
+#[test]
+fn hidpp_replies_count_only_from_the_interface_that_was_asked() {
+    let mut t = two_interface_logitech();
+    // The same interface's short-report collection, where receivers send their errors.
+    let mut short = vendor_collection(0x046D, 0xC094, 1);
+    short.path = short.path.replace("&MI_01", "&MI_01&Col01");
+    short.collection = Some(1);
+    t.collections.push(short);
+    let (col, other, short) = (&t.collections[1], &t.collections[2], &t.collections[3]);
+    let prefix = [0x11, 1, 0x00, 0x0B, 0x80, 0x60];
+
+    for stray in [hidpp(1, 0, 0x0B, &[3]), hidpp(1, 0xFF, 0x00, &[0x0B, 0x05])] {
+        let hid = fake(&t);
+        hid.on_output_from(&other.path, &prefix, vec![stray]);
+        let mut io = guarded(&hid, &t);
+        assert_eq!(lookup(&mut io, col, 1, 0x8060), Err(ScanIoError::NoReply));
+        assert!(!hid.opened().contains(&other.path));
+    }
+
+    let hid = fake(&t);
+    let error = vec![0x10, 1, 0x8F, 0x00, 0x0B, 0x08, 0x00];
+    hid.on_output_from(&short.path, &prefix, vec![error]);
+    assert!(matches!(
+        lookup(&mut guarded(&hid, &t), col, 1, 0x8060),
+        Err(ScanIoError::Transport(_))
+    ));
+}
