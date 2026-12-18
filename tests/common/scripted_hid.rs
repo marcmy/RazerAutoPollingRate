@@ -23,6 +23,8 @@ struct State {
     legacy_sent: Vec<Vec<u8>>,
     opened: Vec<String>,
     fail_code: Option<u32>,
+    inspect_fail_code: Option<u32>,
+    describe_fail_code: Option<u32>,
 }
 
 impl State {
@@ -86,6 +88,16 @@ impl ScriptedHid {
     /// From now on every open, send, read and feature call fails with this Win32 code.
     pub fn fail_with(&self, code: u32) {
         self.state.lock().unwrap().fail_code = Some(code);
+    }
+
+    /// Only `inspect_caps` fails from now on, with this Win32 code.
+    pub fn fail_inspect_with(&self, code: u32) {
+        self.state.lock().unwrap().inspect_fail_code = Some(code);
+    }
+
+    /// Only `describe` fails from now on, with this Win32 code.
+    pub fn fail_describe_with(&self, code: u32) {
+        self.state.lock().unwrap().describe_fail_code = Some(code);
     }
 
     /// Every byte string sent (feature and output reports), in order.
@@ -196,6 +208,12 @@ impl HidPlatform for ScriptedHid {
     }
 
     fn inspect_caps(&self, path: &str) -> Result<HidCaps, HidError> {
+        if let Some(code) = self.state.lock().unwrap().inspect_fail_code {
+            return Err(HidError::Win32 {
+                context: format!("HidD_GetPreparsedData({path}) failed (Win32Error={code})"),
+                code,
+            });
+        }
         let (_, c) = self.find(path).ok_or_else(|| Self::not_found(path))?;
         Ok(HidCaps {
             usage_page: c.usage_page,
@@ -236,7 +254,16 @@ impl HidPlatform for ScriptedHid {
     fn close_all_output_handles(&self) {}
 
     fn describe(&self, path: &str) -> Result<HidCollectionDetails, HidError> {
-        self.state.lock().unwrap().failure("HID describe failed")?;
+        {
+            let s = self.state.lock().unwrap();
+            s.failure("HID describe failed")?;
+            if let Some(code) = s.describe_fail_code {
+                return Err(HidError::Win32 {
+                    context: format!("HidD_GetPreparsedData({path}) failed (Win32Error={code})"),
+                    code,
+                });
+            }
+        }
         let (t, c) = self.find(path).ok_or_else(|| Self::not_found(path))?;
         Ok(HidCollectionDetails {
             input_ids: c.input_ids.clone(),

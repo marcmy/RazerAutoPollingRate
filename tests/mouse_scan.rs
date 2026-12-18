@@ -26,6 +26,7 @@ fn collection(
         input_ids: Vec::new(),
         output_ids: Vec::new(),
         feature_ids: Vec::new(),
+        read_error: None,
     }
 }
 
@@ -282,4 +283,144 @@ fn win32_errors_display_like_the_old_message() {
         err.to_string(),
         HidError::Message(text.to_string()).to_string()
     );
+}
+
+#[test]
+fn collection_numbers_are_hexadecimal() {
+    let mut cols = Vec::new();
+    for (n, name) in [(0x0A, "Col0A"), (0x10, "Col10")] {
+        cols.push((
+            n,
+            collection(
+                &format!("\\\\?\\HID#VID_1234&PID_5678&MI_00&{name}#7&1#{GUID_A}"),
+                None,
+                None,
+                0x01,
+                0x02,
+            ),
+        ));
+    }
+    let hid = ScriptedHid::new(vec![target(
+        0x1234,
+        0x5678,
+        "S",
+        cols.iter().map(|(_, c)| c.clone()).collect(),
+    )]);
+
+    let targets = list_scan_targets(&hid).unwrap();
+
+    let found: Vec<Option<u8>> = targets[0]
+        .collections
+        .iter()
+        .map(|c| c.collection)
+        .collect();
+    assert_eq!(found, vec![Some(0x0A), Some(0x10)]);
+}
+
+#[test]
+fn one_mouse_with_col0a_and_col0b_is_not_a_duplicate() {
+    let make = |name: &str| {
+        collection(
+            &format!("\\\\?\\HID#VID_1234&PID_5678&MI_00&{name}#7&1#{GUID_A}"),
+            None,
+            None,
+            0x01,
+            0x02,
+        )
+    };
+    let hid = ScriptedHid::new(vec![target(
+        0x1234,
+        0x5678,
+        "S",
+        vec![make("Col0A"), make("Col0B")],
+    )]);
+
+    let targets = list_scan_targets(&hid).unwrap();
+
+    assert!(!targets[0].duplicate);
+    assert_eq!(targets[0].collections.len(), 2);
+}
+
+#[test]
+fn successful_reads_leave_read_error_empty() {
+    let hid = ScriptedHid::new(vec![logitech("7&1&0&0000", "S1")]);
+    let targets = list_scan_targets(&hid).unwrap();
+    assert!(targets[0]
+        .collections
+        .iter()
+        .all(|c| c.read_error.is_none()));
+}
+
+#[test]
+fn failed_inspect_is_recorded_as_a_code_and_the_collection_stays_listed() {
+    let hid = ScriptedHid::new(vec![logitech("7&1&0&0000", "S1")]);
+    hid.fail_inspect_with(1167);
+    let targets = list_scan_targets(&hid).unwrap();
+    assert_eq!(targets[0].collections.len(), 2);
+    assert!(targets[0]
+        .collections
+        .iter()
+        .all(|c| c.read_error == Some(1167)));
+}
+
+#[test]
+fn failed_describe_is_recorded_as_a_code_and_the_collection_stays_listed() {
+    let hid = ScriptedHid::new(vec![logitech("7&1&0&0000", "S1")]);
+    hid.fail_describe_with(433);
+    let targets = list_scan_targets(&hid).unwrap();
+    assert_eq!(targets[0].collections.len(), 2);
+    assert!(targets[0]
+        .collections
+        .iter()
+        .all(|c| c.read_error == Some(433)));
+}
+
+#[test]
+fn a_failure_without_a_code_is_recorded_as_zero() {
+    // The fake has no scripted collection for this path, so its errors are plain messages.
+    let hid = ScriptedHid::new(vec![logitech("7&1&0&0000", "S1")]);
+    let mut infos = hid.enumerate(0, 0).unwrap();
+    assert_eq!(infos.len(), 2);
+    infos.clear();
+    let ghost = ScriptedGhost(hid);
+    let targets = list_scan_targets(&ghost).unwrap();
+    assert!(targets[0]
+        .collections
+        .iter()
+        .all(|c| c.read_error == Some(0)));
+}
+
+/// Enumerates devices but cannot read any of them, with errors that carry no code.
+struct ScriptedGhost(ScriptedHid);
+
+impl HidPlatform for ScriptedGhost {
+    fn enumerate(
+        &self,
+        v: u16,
+        p: u16,
+    ) -> Result<Vec<razerautopollingrate::hardware::win_hid::HidDeviceInfo>, HidError> {
+        self.0.enumerate(v, p)
+    }
+    fn inspect_caps(
+        &self,
+        _path: &str,
+    ) -> Result<razerautopollingrate::hardware::win_hid::HidCaps, HidError> {
+        Err(HidError::Message("no code".to_string()))
+    }
+    fn open_input(
+        &self,
+        path: &str,
+    ) -> Result<Box<dyn razerautopollingrate::hardware::win_hid::HidInputHandle>, HidError> {
+        self.0.open_input(path)
+    }
+    fn send_output_report(&self, path: &str, report: &[u8]) -> Result<(), HidError> {
+        self.0.send_output_report(path, report)
+    }
+    fn open_feature(
+        &self,
+        path: &str,
+    ) -> Result<Box<dyn razerautopollingrate::hardware::win_hid::HidFeatureHandle>, HidError> {
+        self.0.open_feature(path)
+    }
+    fn close_all_output_handles(&self) {}
 }

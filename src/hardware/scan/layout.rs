@@ -65,13 +65,17 @@ fn build_target(
         }
         keys.push(key);
 
-        // A collection that cannot be described is still listed, with no lengths or IDs.
-        let caps = hid.inspect_caps(&info.path).unwrap_or(HidCaps {
-            usage_page: info.usage_page,
-            usage: info.usage,
-            ..HidCaps::default()
+        // A collection that cannot be read is still listed. Only the Win32 code of the first
+        // failure is kept (0 when it has none): the error text contains the device path.
+        let mut read_error = None;
+        let caps = hid.inspect_caps(&info.path).unwrap_or_else(|e| {
+            read_error = Some(error_code(&e));
+            HidCaps::default()
         });
-        let details = hid.describe(&info.path).unwrap_or_default();
+        let details = hid.describe(&info.path).unwrap_or_else(|e| {
+            read_error = read_error.or(Some(error_code(&e)));
+            Default::default()
+        });
         manufacturer = manufacturer.or(details.manufacturer);
         firmware_version = firmware_version.or(details.version);
         product_name = product_name.or_else(|| info.product_name.clone());
@@ -94,6 +98,7 @@ fn build_target(
             input_ids: details.input_ids,
             output_ids: details.output_ids,
             feature_ids: details.feature_ids,
+            read_error,
         });
     }
 
@@ -117,7 +122,14 @@ fn build_target(
     }
 }
 
-/// `&Col02` in a Windows HID path, as a number.
+fn error_code(error: &HidError) -> u32 {
+    match error {
+        HidError::Win32 { code, .. } => *code,
+        _ => 0,
+    }
+}
+
+/// `&Col0A` (two hex digits) in a Windows HID path, as a number.
 fn parse_collection(path: &str) -> Option<u8> {
     let lower = path.to_ascii_lowercase();
     let idx = lower.find("&col")?;
@@ -128,7 +140,7 @@ fn parse_collection(path: &str) -> Option<u8> {
         .map(|&b| matches!(b, b'&' | b'#' | b'\\'))
         .unwrap_or(true);
     if boundary_ok {
-        digits.parse().ok()
+        u8::from_str_radix(digits, 16).ok()
     } else {
         None
     }

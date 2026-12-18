@@ -27,6 +27,10 @@ pub struct ScanCollection {
     pub input_ids: Vec<u8>,
     pub output_ids: Vec<u8>,
     pub feature_ids: Vec<u8>,
+    /// `None` when the lengths and report IDs were read. Otherwise the Win32 code of the first
+    /// failed read (0 when it had none), and the lengths and IDs above are not facts. Only the
+    /// code is kept: error text contains the device path.
+    pub read_error: Option<u32>,
 }
 
 impl ScanCollection {
