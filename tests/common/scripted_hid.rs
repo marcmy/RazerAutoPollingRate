@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use razerautopollingrate::hardware::scan::wire::CancelFlag;
 use razerautopollingrate::hardware::scan::{ScanCollection, ScanTarget};
 use razerautopollingrate::hardware::win_hid::{
     HidCaps, HidCollectionDetails, HidDeviceInfo, HidError, HidFeatureHandle, HidInputHandle,
@@ -30,6 +31,10 @@ struct QueuedInput {
 struct State {
     /// The replies to each matching feature request in turn. The last one repeats.
     feature_replies: Vec<(Vec<u8>, VecDeque<Vec<u8>>)>,
+    /// The replies to each read of a report ID in turn. The last one repeats.
+    feature_reports: Vec<(u8, VecDeque<Vec<u8>>)>,
+    cancel_on_read: Option<(u8, CancelFlag)>,
+    feature_read_ids: Vec<u8>,
     output_replies: Vec<ScriptedOutput>,
     pending_feature: Option<Vec<u8>>,
     input_queue: VecDeque<QueuedInput>,
@@ -191,6 +196,19 @@ impl ScriptedHid {
             .push((request_prefix.to_vec(), replies.into()));
     }
 
+    /// Each read of feature report `report_id` gets the next of `replies`, whatever was sent
+    /// before. The last one repeats. As on Windows, the reader gets as many bytes as it asked
+    /// for, with zeros after the reply.
+    pub fn on_feature_read(&self, report_id: u8, replies: Vec<Vec<u8>>) {
+        let mut s = self.state.lock().unwrap();
+        s.feature_reports.push((report_id, replies.into()));
+    }
+
+    /// Cancels the scan while feature report `report_id` is being read.
+    pub fn cancel_on_feature_read(&self, report_id: u8, cancel: &CancelFlag) {
+        self.state.lock().unwrap().cancel_on_read = Some((report_id, cancel.clone()));
+    }
+
     /// After an output report starting with `request_prefix` is sent, `replies` are queued for
     /// input handles to read.
     pub fn on_output(&self, request_prefix: &[u8], replies: Vec<Vec<u8>>) {
@@ -279,6 +297,11 @@ impl ScriptedHid {
         self.state.lock().unwrap().feature_read_lens.clone()
     }
 
+    /// The report ID asked for by each `get_feature_report`, in order.
+    pub fn feature_read_ids(&self) -> Vec<u8> {
+        self.state.lock().unwrap().feature_read_ids.clone()
+    }
+
     /// Output reports sent through `write_output_report`.
     pub fn sent_by_write_output_report(&self) -> Vec<Vec<u8>> {
         self.state.lock().unwrap().written.clone()
@@ -351,10 +374,27 @@ impl HidFeatureHandle for ScriptedFeature {
         Ok(data.len())
     }
 
-    fn get_feature_report(&mut self, _report_id: u8, len: usize) -> Result<Vec<u8>, HidError> {
+    fn get_feature_report(&mut self, report_id: u8, len: usize) -> Result<Vec<u8>, HidError> {
         let mut s = self.state.lock().unwrap();
         s.failure("HidD_GetFeature failed")?;
         s.feature_read_lens.push(len);
+        s.feature_read_ids.push(report_id);
+        if let Some((_, cancel)) = s.cancel_on_read.as_ref().filter(|(id, _)| *id == report_id) {
+            cancel.cancel();
+        }
+        if let Some((_, replies)) = s
+            .feature_reports
+            .iter_mut()
+            .find(|(id, _)| *id == report_id)
+        {
+            let next = match replies.len() {
+                0 | 1 => replies.front().cloned(),
+                _ => replies.pop_front(),
+            };
+            let mut reply = next.unwrap_or_default();
+            reply.resize(len, 0);
+            return Ok(reply);
+        }
         let request = s.pending_feature.clone().unwrap_or_default();
         s.feature_replies
             .iter_mut()

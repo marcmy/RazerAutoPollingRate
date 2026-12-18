@@ -15,6 +15,7 @@ use razerautopollingrate::updater::version::{parse_rolling_version, to_internal_
 
 const PACKAGE_NAME: &str = "razerautopollingrate";
 const DEFAULT_REPOSITORY: &str = "marcmy/RazerAutoPollingRate";
+const THIRD_PARTY_NOTICES: &str = include_str!("../../THIRD_PARTY_NOTICES.md");
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -394,6 +395,13 @@ pub fn package_portable(
         .map_err(|e| format!("Zip write version.json failed: {e}"))?;
 
     writer
+        .start_file("THIRD_PARTY_NOTICES.md", opts)
+        .map_err(|e| format!("Zip start_file THIRD_PARTY_NOTICES.md failed: {e}"))?;
+    writer
+        .write_all(THIRD_PARTY_NOTICES.as_bytes())
+        .map_err(|e| format!("Zip write THIRD_PARTY_NOTICES.md failed: {e}"))?;
+
+    writer
         .finish()
         .map_err(|e| format!("Zip finish failed: {e}"))?;
     Ok(())
@@ -724,5 +732,38 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].ends_with("  RazerAutoPollingRate-20261216.0818-win64-portable.zip"));
         assert_eq!(lines[0].split("  ").next().unwrap().len(), 64);
+    }
+
+    #[test]
+    fn portable_package_contains_third_party_notices() {
+        let dir = TempDir::new().unwrap();
+        let fake_exe = dir.path().join("razerautopollingrate.exe");
+        fs::write(&fake_exe, b"MZ\x90\x00FAKE_PE_PAYLOAD").unwrap();
+        let zip_path = dir.path().join("portable.zip");
+        package_portable(&fake_exe, "1.3.6", "1.3.6", &zip_path, None).unwrap();
+
+        let mut archive = zip::ZipArchive::new(File::open(&zip_path).unwrap()).unwrap();
+        let mut packaged = String::new();
+        archive
+            .by_name("THIRD_PARTY_NOTICES.md")
+            .unwrap()
+            .read_to_string(&mut packaged)
+            .unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let notices = fs::read_to_string(root.join("THIRD_PARTY_NOTICES.md")).unwrap();
+        assert_eq!(packaged, notices);
+        for copyright in [
+            "Copyright © 2015-2017 Red Hat, Inc.",
+            "Copyright (c) 2024 geezmolycos",
+        ] {
+            assert!(packaged.contains(copyright), "{copyright}");
+        }
+        // Both licences are there, not just the copyright lines.
+        assert_eq!(
+            packaged
+                .matches("THE SOFTWARE IS PROVIDED \"AS IS\"")
+                .count(),
+            2
+        );
     }
 }

@@ -7,6 +7,7 @@ pub mod layout;
 pub mod logitech;
 pub mod pulsar;
 pub mod razer;
+pub mod vendor_tables;
 pub mod wire;
 
 use wire::ScanIoError;
