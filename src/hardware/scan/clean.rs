@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
 /// A shorter serial number identifies nobody, and blanking it would blank unrelated data. Also
-/// the shortest piece of one that is blanked where a reply begins or ends.
+/// the shortest piece of one that is blanked where a text or reply begins or ends.
 const MIN_PRIVATE_LEN: usize = 4;
 /// The shortest piece of a serial number that is blanked anywhere in a reply: characters of its
 /// text, and bytes of its raw form.
@@ -366,9 +366,8 @@ fn mark_copies<T: PartialEq>(private: &mut [bool], haystack: &[T], needle: &[T])
 }
 
 /// Marks what a cut left of `needle`: an end of it that runs past the end of `haystack` or began
-/// before its start, or all of a `haystack` that is itself one piece of it. For pieces too short
-/// to be blanked anywhere else.
-fn mark_edge_pieces<T: PartialEq>(private: &mut [bool], haystack: &[T], needle: &[T]) {
+/// before its start.
+fn mark_cut_copies<T: PartialEq>(private: &mut [bool], haystack: &[T], needle: &[T]) {
     for len in MIN_PRIVATE_LEN..needle.len() {
         let (head, tail) = (&needle[..len], &needle[needle.len() - len..]);
         if haystack.ends_with(head) && !is_uniform(head) {
@@ -378,6 +377,12 @@ fn mark_edge_pieces<T: PartialEq>(private: &mut [bool], haystack: &[T], needle: 
             private[..len].fill(true);
         }
     }
+}
+
+/// `mark_cut_copies`, and all of a `haystack` that is itself one piece of `needle`. For pieces too
+/// short to be blanked anywhere else in a reply.
+fn mark_edge_pieces<T: PartialEq>(private: &mut [bool], haystack: &[T], needle: &[T]) {
+    mark_cut_copies(private, haystack, needle);
     if haystack.len() >= MIN_PRIVATE_LEN
         && !is_uniform(haystack)
         && needle
@@ -535,6 +540,7 @@ impl Cleaner {
             view.mark(&mut private, |found, chars| {
                 for form in &self.serial.text {
                     mark_copies(found, chars, &form.folded);
+                    mark_cut_copies(found, chars, &form.folded);
                 }
             });
         }

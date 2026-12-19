@@ -647,13 +647,33 @@ fn shortening_never_leaves_part_of_a_private_value() {
             assert!(!text.contains(part), "{part} after {}", padding.len());
         }
     }
-    // Texts lose whole copies only: here the serial begins with the name of the mouse.
+    // A name the mouse itself cut short, at either end.
+    for (name, expected) in [
+        ("Mouse AB12CD3", format!("Mouse {REMOVED}")),
+        ("2CD34EF Mouse", format!("{REMOVED} Mouse")),
+        ("Mouse AB1", "Mouse AB1".to_string()),
+    ] {
+        request.model_name = name.to_string();
+        assert_eq!(json(&report(&request, &[]))["modelName"], expected);
+    }
+}
+
+#[test]
+fn a_model_name_that_is_part_of_the_serial_survives_inside_a_text() {
+    let mut request = razer();
     request.target.serial_number = Some("VIPER12345".to_string());
-    request.model_name = "Razer Viper".to_string();
-    request.target.product_name = Some("Viper (viper12345)".to_string());
-    let json = json(&report(&request, &[]));
-    assert_eq!(json["modelName"], "Razer Viper");
-    assert_eq!(json["productName"], format!("Viper ({REMOVED})"));
+    request.model_name = "Razer Viper Mini".to_string();
+    request.target.product_name = Some("Viper Mini (viper12345)".to_string());
+    let shown = json(&report(&request, &[]));
+    assert_eq!(shown["modelName"], "Razer Viper Mini");
+    assert_eq!(shown["productName"], format!("Viper Mini ({REMOVED})"));
+    // Six characters in a row are enough in a reply only.
+    request.target.serial_number = Some("00BASILISK99".to_string());
+    request.model_name = "Razer Basilisk V3".to_string();
+    request.target.product_name = Some("Basilisk".to_string());
+    let shown = json(&report(&request, &[]));
+    assert_eq!(shown["modelName"], "Razer Basilisk V3");
+    assert_eq!(shown["productName"], "Basilisk");
 }
 
 // ---------------------------------------------------------------------------------------------
