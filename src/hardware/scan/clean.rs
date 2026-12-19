@@ -1,8 +1,15 @@
 //! Removes private values from text and replies, and makes text safe to show in a public issue.
 
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
+
 /// A shorter serial number identifies nobody, and blanking it would blank unrelated data. Also
-/// the shortest piece of a serial number that is blanked where a text or reply was cut.
+/// the shortest piece of one that is blanked where a reply begins or ends.
 const MIN_PRIVATE_LEN: usize = 4;
+/// The shortest piece of a serial number that is blanked anywhere in a reply: characters of its
+/// text, and bytes of its raw form.
+const TEXT_PIECE: usize = 6;
+const RAW_PIECE: usize = 4;
 const REMOVED: &str = "[removed]";
 const ZERO_WIDTH_SPACE: char = '\u{200B}';
 
@@ -73,8 +80,8 @@ fn is_invisible(c: char) -> bool {
         )
 }
 
-/// Spaced hex, with `XX` for every byte of a copy of `serial`: as ASCII or UTF-16LE text in any
-/// letter case, or as raw bytes when it is six or more hex digits.
+/// Spaced hex, with `XX` for every byte of a copy or a long enough piece of `serial`: as UTF-8 or
+/// UTF-16LE text in any letter case, or as raw bytes when it is six or more hex digits.
 pub fn redact(bytes: &[u8], serial: Option<&str>) -> String {
     SerialForms::new(serial).redact(bytes)
 }
@@ -137,8 +144,7 @@ impl View {
         }))
     }
 
-    /// UTF-16LE that begins at byte `offset`. A last character that lost its second byte is read
-    /// as if that was zero.
+    /// UTF-16LE that begins at byte `offset`. A last odd byte is read as if a zero followed.
     fn of_utf16(bytes: &[u8], offset: usize) -> Self {
         let (pairs, rest) = bytes.get(offset..).unwrap_or_default().as_chunks();
         let units = pairs.iter().map(|&pair| u16::from_le_bytes(pair));
@@ -173,13 +179,15 @@ impl View {
 /// Stands for bytes that are no text. Never assigned to a character.
 const NOT_TEXT: char = '\u{10FFFF}';
 
-/// Adds `c` in lower case. It goes through upper case, so that every spelling of a letter ends up
-/// the same, also where that takes more characters: `ß` becomes `ss`, like `SS`.
+/// Adds `c` in lower case. It goes there and back through upper case, so that every spelling of a
+/// letter ends up the same, also where that takes more characters: `ß` and `ẞ` become `ss`, like
+/// `SS`.
 fn fold(c: char, out: &mut Vec<char>) {
     if c.is_ascii() {
         out.push(c.to_ascii_lowercase());
     } else {
-        out.extend(c.to_uppercase().flat_map(char::to_lowercase));
+        let upper = c.to_lowercase().flat_map(char::to_uppercase);
+        out.extend(upper.flat_map(char::to_lowercase));
     }
 }
 
@@ -195,61 +203,133 @@ fn without_invisible(text: &str) -> String {
 
 /// The serial number in every form it is looked for. All empty when there is nothing to blank.
 pub(super) struct SerialForms {
-    /// As it is and without its invisible characters, both folded.
-    text: Vec<Vec<char>>,
-    raw: Option<Vec<u8>>,
+    /// As it is and without its invisible characters.
+    text: Vec<TextForm>,
+    raw: Option<(Vec<u8>, Pieces<u8, RAW_PIECE>)>,
+}
+
+struct TextForm {
+    folded: Vec<char>,
+    pieces: Pieces<char, TEXT_PIECE>,
+    /// For UTF-8 and for UTF-16LE.
+    split: [SplitCharacters; 2],
+}
+
+impl TextForm {
+    fn new(text: &str) -> Self {
+        let mut folded = Vec::new();
+        // Each folded character with the ones it can be written as, or be a part of.
+        let mut spellings = Vec::new();
+        for c in text.chars() {
+            fold(c, &mut folded);
+            for &f in &folded[spellings.len()..] {
+                let own = c.to_lowercase().chain(c.to_uppercase()).chain([c]);
+                let mut written_as: Vec<char> = own.chain(f.to_uppercase()).chain([f]).collect();
+                written_as.sort_unstable();
+                written_as.dedup();
+                spellings.push(written_as);
+            }
+        }
+        Self {
+            pieces: Pieces::new(&folded),
+            split: [
+                SplitCharacters::new(&spellings, View::of_utf8, |c| c.to_string().into_bytes()),
+                SplitCharacters::new(&spellings, |bytes| View::of_utf16(bytes, 0), utf16_bytes),
+            ],
+            folded,
+        }
+    }
 }
 
 impl SerialForms {
     fn new(serial: Option<&str>) -> Self {
         let original = serial.unwrap_or("").trim();
         let visible = without_invisible(original);
-        let mut text = Vec::new();
+        let mut text: Vec<TextForm> = Vec::new();
         for form in [original, visible.trim()] {
-            if form.chars().count() >= MIN_PRIVATE_LEN && !text.contains(&folded(form)) {
-                text.push(folded(form));
+            let known = text.iter().any(|known| known.folded == folded(form));
+            if form.chars().count() >= MIN_PRIVATE_LEN && !visible.trim().is_empty() && !known {
+                text.push(TextForm::new(form));
             }
         }
-        let raw = raw_serial(&visible);
+        let raw = raw_serial(&visible).map(|raw| {
+            let pieces = Pieces::new(&raw);
+            (raw, pieces)
+        });
         Self { text, raw }
     }
 
     pub(super) fn redact(&self, bytes: &[u8]) -> String {
         let mut private = vec![false; bytes.len()];
         if !self.text.is_empty() {
-            View::of_utf8(bytes).mark(&mut private, |found, chars| {
-                for form in &self.text {
-                    mark_copies(found, chars, form);
-                    mark_pieces(found, chars, form);
-                }
-            });
-            for offset in [0, 1] {
-                let view = View::of_utf16(bytes, offset);
+            let utf16 = |offset| View::of_utf16(bytes, offset);
+            for view in [View::of_utf8(bytes), utf16(0), utf16(1)] {
                 view.mark(&mut private, |found, chars| {
                     for form in &self.text {
-                        mark_copies(found, chars, form);
+                        mark_copies(found, chars, &form.folded);
+                        mark_edge_pieces(found, chars, &form.folded);
+                        form.pieces.mark(found, chars);
                     }
                 });
-                let mut piece_at_start = false;
-                view.mark(&mut private, |found, chars| {
-                    for form in &self.text {
-                        mark_pieces(found, chars, form);
-                    }
-                    piece_at_start = found.first() == Some(&true);
-                });
-                // The byte before it is the other half of a character of the serial.
-                if piece_at_start {
-                    private[..offset].fill(true);
+            }
+            for form in &self.text {
+                for split in &form.split {
+                    split.mark(&mut private, bytes, &form.folded);
                 }
             }
         }
-        if let Some(raw) = &self.raw {
+        if let Some((raw, pieces)) = &self.raw {
             mark_copies(&mut private, bytes, raw);
-            mark_pieces(&mut private, bytes, raw);
+            mark_edge_pieces(&mut private, bytes, raw);
+            pieces.mark(&mut private, bytes);
         }
         let shown = bytes.iter().zip(private);
         spaced_hex(shown.map(|(&byte, private)| (!private).then_some(byte)))
     }
+}
+
+/// Every run of `N` items of a serial number, except those of one repeated item, like padding.
+struct Pieces<T, const N: usize> {
+    runs: HashSet<[T; N]>,
+    /// By the low byte of an item: whether the serial number can have it. Almost no other item
+    /// has to be looked up in `runs`.
+    common: [bool; 256],
+}
+
+impl<T: Copy + Eq + Hash + Into<u32>, const N: usize> Pieces<T, N> {
+    fn new(serial: &[T]) -> Self {
+        let mut common = [false; 256];
+        for &item in serial {
+            common[low_byte(item)] = true;
+        }
+        let runs = serial.array_windows().filter(|run| !is_uniform(*run));
+        Self {
+            runs: runs.copied().collect(),
+            common,
+        }
+    }
+
+    /// Marks all of them in `haystack`, wherever they are.
+    fn mark(&self, private: &mut [bool], haystack: &[T]) {
+        let mut possible = 0;
+        for (last, &item) in haystack.iter().enumerate() {
+            possible = if self.common[low_byte(item)] {
+                possible + 1
+            } else {
+                0
+            };
+            if possible >= N {
+                let run = last + 1 - N..last + 1;
+                if self.runs.contains(&haystack[run.clone()]) {
+                    private[run].fill(true);
+                }
+            }
+        }
+    }
+}
+
+fn low_byte<T: Into<u32>>(item: T) -> usize {
+    (item.into() & 0xFF) as usize
 }
 
 /// The bytes that six or more hex digits stand for, however they are separated, unless the bytes
@@ -285,9 +365,10 @@ fn mark_copies<T: PartialEq>(private: &mut [bool], haystack: &[T], needle: &[T])
     }
 }
 
-/// Marks what is there of a cut-off copy of `needle`: one that runs past the end of `haystack` or
-/// began before its start.
-fn mark_cut_copies<T: PartialEq>(private: &mut [bool], haystack: &[T], needle: &[T]) {
+/// Marks what a cut left of `needle`: an end of it that runs past the end of `haystack` or began
+/// before its start, or all of a `haystack` that is itself one piece of it. For pieces too short
+/// to be blanked anywhere else.
+fn mark_edge_pieces<T: PartialEq>(private: &mut [bool], haystack: &[T], needle: &[T]) {
     for len in MIN_PRIVATE_LEN..needle.len() {
         let (head, tail) = (&needle[..len], &needle[needle.len() - len..]);
         if haystack.ends_with(head) && !is_uniform(head) {
@@ -297,11 +378,6 @@ fn mark_cut_copies<T: PartialEq>(private: &mut [bool], haystack: &[T], needle: &
             private[..len].fill(true);
         }
     }
-}
-
-/// `mark_cut_copies`, and all of a `haystack` that is itself one piece of `needle`.
-fn mark_pieces<T: PartialEq>(private: &mut [bool], haystack: &[T], needle: &[T]) {
-    mark_cut_copies(private, haystack, needle);
     if haystack.len() >= MIN_PRIVATE_LEN
         && !is_uniform(haystack)
         && needle
@@ -309,6 +385,102 @@ fn mark_pieces<T: PartialEq>(private: &mut [bool], haystack: &[T], needle: &[T])
             .any(|piece| piece == haystack)
     {
         private.fill(true);
+    }
+}
+
+fn utf16_bytes(c: char) -> Vec<u8> {
+    let mut units = [0; 2];
+    let units = c.encode_utf16(&mut units).iter();
+    units.flat_map(|unit| unit.to_le_bytes()).collect()
+}
+
+/// Finds a piece of the serial number where the reply begins or ends in the middle of one of its
+/// characters.
+struct SplitCharacters {
+    read: fn(&[u8]) -> View,
+    /// Every character takes a multiple of this many bytes.
+    unit: usize,
+    /// The bytes a cut can leave of a character at the end of a reply, and where in the folded
+    /// serial number such characters are.
+    first_bytes: HashMap<Vec<u8>, Vec<usize>>,
+    /// The same for the beginning of a reply.
+    last_bytes: HashMap<Vec<u8>, Vec<usize>>,
+}
+
+impl SplitCharacters {
+    fn new(spellings: &[Vec<char>], read: fn(&[u8]) -> View, encode: fn(char) -> Vec<u8>) -> Self {
+        let (mut first_bytes, mut last_bytes) = (HashMap::new(), HashMap::new());
+        let add = |map: &mut HashMap<_, Vec<_>>, part: &[u8], at| {
+            let places = map.entry(part.to_vec()).or_default();
+            if !places.contains(&at) {
+                places.push(at);
+            }
+        };
+        for (at, written_as) in spellings.iter().enumerate() {
+            for bytes in written_as.iter().map(|&c| encode(c)) {
+                for middle in 1..bytes.len() {
+                    add(&mut first_bytes, &bytes[..middle], at);
+                    add(&mut last_bytes, &bytes[middle..], at);
+                }
+            }
+        }
+        Self {
+            read,
+            unit: encode('a').len(),
+            first_bytes,
+            last_bytes,
+        }
+    }
+
+    /// Marks the piece with what is left of the split character, which counts as a whole one.
+    fn mark(&self, private: &mut [bool], bytes: &[u8], serial: &[char]) {
+        // Longer pieces are found without this, so only the characters nearby matter.
+        const NEARBY: usize = 4 * TEXT_PIECE;
+        let same = |pair: &(&char, &char)| pair.0 == pair.1;
+        // `known` whole characters are next to it, and that may be all there is in the serial or
+        // in the reply.
+        let is_private = |known: usize, is_all: bool| {
+            known + 1 >= TEXT_PIECE || (is_all && known + 1 >= MIN_PRIVATE_LEN)
+        };
+        for part in 1..=bytes.len().min(3) {
+            let (whole, rest) = bytes.split_at(bytes.len() - part);
+            if let Some(places) = self.first_bytes.get(rest) {
+                // Read from where a UTF-16 character begins: the cut is an even distance away.
+                let from = whole
+                    .len()
+                    .saturating_sub(NEARBY)
+                    .max(whole.len() % self.unit);
+                let view = (self.read)(&whole[from..]);
+                for &at in places {
+                    let before = serial[..at].iter().rev();
+                    let known = view.chars.iter().rev().zip(before).take_while(same).count();
+                    let is_all = known == at || known == view.chars.len();
+                    if !view.chars.ends_with(serial)
+                        && is_private(known, is_all)
+                        && !is_uniform(&serial[at - known..=at])
+                    {
+                        let start = view.sources[view.chars.len() - known].0;
+                        private[from + start..].fill(true);
+                    }
+                }
+            }
+
+            let (rest, whole) = bytes.split_at(part);
+            if let Some(places) = self.last_bytes.get(rest) {
+                let view = (self.read)(&whole[..whole.len().min(NEARBY)]);
+                for &at in places {
+                    let after = &serial[at + 1..];
+                    let known = view.chars.iter().zip(after).take_while(same).count();
+                    let is_all = known == after.len() || known == view.chars.len();
+                    if !view.chars.starts_with(serial)
+                        && is_private(known, is_all)
+                        && !is_uniform(&serial[at..=at + known])
+                    {
+                        private[..part + view.sources[known - 1].1].fill(true);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -362,8 +534,7 @@ impl Cleaner {
         ] {
             view.mark(&mut private, |found, chars| {
                 for form in &self.serial.text {
-                    mark_copies(found, chars, form);
-                    mark_cut_copies(found, chars, form);
+                    mark_copies(found, chars, &form.folded);
                 }
             });
         }
@@ -508,6 +679,18 @@ fn profile_start(before: &[char]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_spelling_of_a_letter_folds_the_same() {
+        for c in char::MIN..=char::MAX {
+            let (lower, upper) = (c.to_lowercase().to_string(), c.to_uppercase().to_string());
+            if lower != upper {
+                let own = folded(&c.to_string());
+                assert_eq!(folded(&lower), own, "{c:?} in lower case");
+                assert_eq!(folded(&upper), own, "{c:?} in upper case");
+            }
+        }
+    }
 
     #[test]
     fn private_names_come_from_the_environment() {

@@ -227,7 +227,10 @@ fn serials_are_found_whatever_their_characters() {
     for (serial, copies) in [
         ("ÄäB12x", &["ÄäB12x", "ääb12X", "ÄÄB12X"][..]),
         ("AB\u{1}12CD", &["AB\u{1}12CD", "ab\u{1}12cd", "AB12CD"]),
-        ("Straße9", &["Straße9", "STRASSE9", "strasse9"]),
+        (
+            "Straße12",
+            &["Straße12", "STRASSE12", "strasse12", "STRAẞE12"],
+        ),
         ("İx12\u{212A}", &["İx12\u{212A}", "i\u{307}X12k"]),
         ("ŉab\u{200B}1", &["ŉab\u{200B}1", "ŉAB1"]),
     ] {
@@ -269,6 +272,128 @@ fn a_reply_that_is_one_piece_of_the_serial_is_blanked() {
     // Too short to identify anybody, or nothing but zeros.
     assert_eq!(redact(b"12c", Some(serial)), "31 32 63");
     assert_eq!(redact(&[0; 4], Some("120000000034")), "00 00 00 00");
+}
+
+#[test]
+fn a_serial_cut_inside_a_character_is_blanked() {
+    for (serial, cut_at_end) in [("AB12CD34Ω9", true), ("9ΩAB12CD34", false), ("AB1Ω9", true)] {
+        let omega = serial.find('Ω').unwrap();
+        // The bytes up to the middle of the character, or from there on.
+        let cut = |text: Vec<u8>, middle: usize| match cut_at_end {
+            true => text[..middle].to_vec(),
+            false => text[middle..].to_vec(),
+        };
+        let utf8 = cut(serial.as_bytes().to_vec(), omega + 1);
+        let wide = cut(utf16(serial), 2 * omega + 1);
+        for piece in [utf8, wide] {
+            let blank = vec!["XX"; piece.len()].join(" ");
+            assert_eq!(redact(&piece, Some(serial)), blank, "{serial}");
+            for filler in [1, 2, 1015] {
+                let filler = vec![0x01; filler];
+                let (reply, expected) = match cut_at_end {
+                    true => (
+                        [&filler[..], &piece].concat(),
+                        [hex(&filler), blank.clone()],
+                    ),
+                    false => (
+                        [&piece[..], &filler].concat(),
+                        [blank.clone(), hex(&filler)],
+                    ),
+                };
+                let shown = redact(&reply, Some(serial));
+                assert_eq!(shown, expected.join(" "), "{serial}");
+            }
+        }
+    }
+}
+
+#[test]
+fn pieces_of_the_serial_are_blanked_wherever_they_are() {
+    let serial = "AB12CD34EF56GH";
+    let check = |before: &[u8], piece: &[u8], after: &[u8], serial: &str, blanked: bool| {
+        let shown = redact(&[before, piece, after].concat(), Some(serial));
+        let middle = match blanked {
+            true => vec!["XX"; piece.len()].join(" "),
+            false => hex(piece),
+        };
+        let expected = format!("{} {middle} {}", hex(before), hex(after));
+        assert_eq!(shown, expected.trim(), "{piece:02X?} of {serial}");
+    };
+    // An even and an odd number of bytes in front give UTF-16LE both alignments.
+    for before in [&[0x01][..], &[0x01, 0x02]] {
+        for after in [&[0x03, 0x03][..], &[0x00, 0x00], &[0x03], &[]] {
+            for piece in [
+                "AB12CD",
+                "ab12cd34EF56",
+                "2CD34E",
+                "12cd34ef",
+                "4EF56GH",
+                serial,
+            ] {
+                check(before, piece.as_bytes(), after, serial, true);
+                check(before, &utf16(piece), after, serial, true);
+            }
+            for piece in [
+                [0xAB, 0x12, 0xCD, 0x34],
+                [0x12, 0xCD, 0x34, 0xEF],
+                [0x34, 0xEF, 0x56, 0x78],
+            ] {
+                check(before, &piece, after, "AB12CD34EF5678", true);
+            }
+        }
+        // Five characters, or three raw bytes, are too few.
+        for after in [&[0x03, 0x03][..], &[0x03]] {
+            check(before, b"2CD34", after, serial, false);
+            check(before, &utf16("2CD34"), after, serial, false);
+            check(before, &[0x12, 0xCD, 0x34], after, "AB12CD34EF", false);
+        }
+    }
+    // Padding is in the serial too, but says nothing.
+    let zeros = [0; 12];
+    check(&[0x01], &zeros, &[0x02], "1200000000000034", false);
+    check(&[0x01], &[b'0'; 12], &[0x02], "1200000000000034", false);
+}
+
+#[test]
+fn a_report_id_in_front_of_the_serial_stays() {
+    for serial in [SERIAL, "ABABABABAB"] {
+        for id in [0x00, 0x08] {
+            let shown = redact(&[&[id][..], &utf16(serial)].concat(), Some(serial));
+            assert_eq!(shown, format!("{id:02X} {}", ["XX"; 20].join(" ")));
+        }
+    }
+}
+
+#[test]
+fn a_serial_without_visible_characters_is_not_looked_for() {
+    assert_eq!(
+        redact(&[0, 0, 0, 0, 0, 0], Some("\0\0\0\0")),
+        "00 00 00 00 00 00"
+    );
+    assert_eq!(
+        redact(&[1, 2, 3, 4], Some("\u{1}\u{2}\u{3}\u{4}")),
+        "01 02 03 04"
+    );
+}
+
+#[test]
+fn long_serials_and_many_replies_stay_fast() {
+    let serial: String = (0..126u32)
+        .map(|i| char::from(b'A' + (i * i % 23) as u8))
+        .collect();
+    // Letters of the serial all over, so that no shortcut helps.
+    let reply: Vec<u8> = serial.bytes().rev().cycle().take(1024).collect();
+    let replies = vec![reply; 2_000];
+    let mut request = razer();
+    request.target.serial_number = Some(serial);
+    let started = Instant::now();
+    report(
+        &request,
+        &[probe(Protocol::Asus, ProbeOutcome::Unexpected, replies)],
+    );
+    let took = started.elapsed();
+    println!("took {took:?}");
+    assert!(took < Duration::from_secs(10), "{took:?}");
 }
 
 #[test]
@@ -493,7 +618,7 @@ fn user_and_computer_names_are_removed() {
         ("Z🖱d", "at Z🖱\u{FE0F}d", "at #"),
         ("test", "fastest latest test", "fastest latest #"),
         ("razer", "razerhid.dll razer.dll", "razerhid.dll #.dll"),
-        ("Straße", "in STRASSE.", "in #."),
+        ("Straße", "in STRASSE, STRAẞE.", "in #, #."),
         // Single letters and missing names are not looked for.
         ("a", "a b", "a b"),
         ("", "a b", "a b"),
@@ -522,12 +647,13 @@ fn shortening_never_leaves_part_of_a_private_value() {
             assert!(!text.contains(part), "{part} after {}", padding.len());
         }
     }
-    // A name the mouse itself cut short.
-    request.model_name = "Mouse AB12CD3".to_string();
-    assert_eq!(
-        json(&report(&request, &[]))["modelName"],
-        format!("Mouse {REMOVED}")
-    );
+    // Texts lose whole copies only: here the serial begins with the name of the mouse.
+    request.target.serial_number = Some("VIPER12345".to_string());
+    request.model_name = "Razer Viper".to_string();
+    request.target.product_name = Some("Viper (viper12345)".to_string());
+    let json = json(&report(&request, &[]));
+    assert_eq!(json["modelName"], "Razer Viper");
+    assert_eq!(json["productName"], format!("Viper ({REMOVED})"));
 }
 
 // ---------------------------------------------------------------------------------------------
