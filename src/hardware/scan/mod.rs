@@ -1,22 +1,30 @@
 //! User-started scan that describes an unsupported mouse.
 //!
-//! These types hold device paths and serial numbers, which must never reach a report. They
-//! deliberately do not derive `Serialize`.
+//! `ScanTarget` and `ScanCollection` hold device paths and serial numbers, which must never reach
+//! a report. They deliberately do not derive `Serialize`. `report.rs` makes the cleaned copies.
 
 pub mod layout;
 pub mod logitech;
 pub mod pulsar;
 pub mod razer;
+pub mod report;
 pub mod vendor_tables;
 pub mod wire;
 
-use wire::ScanIoError;
+use serde::Serialize;
+
+use crate::hardware::devices::{CRAZYLIGHT_VENDOR_ID, RAZER_VENDOR_ID};
+use crate::hardware::win_hid::HidPlatform;
+
+use report::ScanReport;
+use wire::{CancelFlag, GuardedIo, ScanIoError};
 
 /// At most this many distinct replies are kept per step, and this many bytes of each.
 const MAX_REPLIES: usize = 256;
 const MAX_REPLY_BYTES: usize = 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum ScanConnection {
     Usb,
     Bluetooth,
@@ -66,7 +74,8 @@ pub struct ScanTarget {
     pub duplicate: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Protocol {
     RazerHyperPolling,
     RazerClassic,
@@ -140,4 +149,99 @@ pub(crate) fn remember_reply(replies: &mut Vec<Vec<u8>>, report: &[u8]) {
     if replies.len() < MAX_REPLIES && !replies.iter().any(|kept| kept == report) {
         replies.push(report.to_vec());
     }
+}
+
+/// What to scan, and what the app knows around it. It holds private values through `target`.
+#[derive(Debug, Clone)]
+pub struct ScanRequest {
+    pub target: ScanTarget,
+    /// As the user typed it.
+    pub model_name: String,
+    pub app_version: String,
+    pub windows_build: String,
+    pub already_supported: bool,
+    /// What the app's normal switching says is wrong with this mouse. Can contain device paths.
+    pub current_app_error: Option<String>,
+}
+
+/// Progress of a scan. Every scan ends with exactly one `Finished` or `Failed`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScanEvent {
+    Identified,
+    LayoutRead,
+    Trying(Protocol),
+    Finished(Box<ScanReport>),
+    /// A message for the user, without any raw error text.
+    Failed(String),
+}
+
+type Reader = fn(&mut GuardedIo<'_>, &ScanTarget) -> Result<Vec<ProbeResult>, ScanIoError>;
+
+/// The reader for a brand, and the protocols it tries. `None` means nothing may be sent.
+fn reader_for(vendor_id: u16) -> Option<(&'static [Protocol], Reader)> {
+    Some(match vendor_id {
+        RAZER_VENDOR_ID => (
+            &[Protocol::RazerHyperPolling, Protocol::RazerClassic],
+            razer::probe,
+        ),
+        CRAZYLIGHT_VENDOR_ID => (&[Protocol::PulsarNordic], pulsar::probe),
+        0x046D => (&[Protocol::LogitechHidpp], logitech::probe),
+        0x0B05 => (&[Protocol::Asus], vendor_tables::probe_asus),
+        0x258A | 0x3794 => (&[Protocol::SinoWealth], vendor_tables::probe_sinowealth),
+        0x1E7D => (&[Protocol::Roccat], vendor_tables::probe_roccat),
+        _ => return None,
+    })
+}
+
+/// Tries the known read commands for the mouse's brand and reports what came back.
+pub fn run_scan(
+    hid: &dyn HidPlatform,
+    request: ScanRequest,
+    cancel: &CancelFlag,
+    on_event: &mut dyn FnMut(ScanEvent),
+) {
+    // A read can use several collections, and here they could belong to different mice.
+    if request.target.duplicate {
+        let message = "Two identical mice are connected. Unplug one of them and try again.";
+        on_event(ScanEvent::Failed(message.to_string()));
+        return;
+    }
+    on_event(ScanEvent::Identified);
+    on_event(ScanEvent::LayoutRead);
+    let last = match try_known_commands(hid, &request.target, cancel, on_event) {
+        Ok(probes) => ScanEvent::Finished(Box::new(ScanReport::new(&request, &probes))),
+        Err(error) => ScanEvent::Failed(
+            match error {
+                ScanIoError::Cancelled => "The scan was cancelled.",
+                ScanIoError::Unplugged => "The mouse was disconnected. Reconnect it and try again.",
+                _ => "The scan could not be completed. Please try again.",
+            }
+            .to_string(),
+        ),
+    };
+    on_event(last);
+}
+
+fn try_known_commands(
+    hid: &dyn HidPlatform,
+    target: &ScanTarget,
+    cancel: &CancelFlag,
+    on_event: &mut dyn FnMut(ScanEvent),
+) -> Result<Vec<ProbeResult>, ScanIoError> {
+    if cancel.is_cancelled() {
+        return Err(ScanIoError::Cancelled);
+    }
+    let mut probes = Vec::new();
+    if let Some((protocols, read)) = reader_for(target.vendor_id) {
+        // One reader can try several protocols, and doesn't say when it moves on.
+        for &protocol in protocols {
+            on_event(ScanEvent::Trying(protocol));
+        }
+        probes = read(&mut GuardedIo::new(hid, target, cancel.clone()), target)?;
+    }
+    // The user may have cancelled after the last request.
+    if cancel.is_cancelled() {
+        return Err(ScanIoError::Cancelled);
+    }
+    Ok(probes)
 }
