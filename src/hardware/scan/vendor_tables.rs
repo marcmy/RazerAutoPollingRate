@@ -137,8 +137,8 @@ const ASUS_DEBOUNCE_TIMES: u8 = 8;
 /// Where a settings reply holds the rate, counted from the byte after the report ID.
 struct AsusLayout {
     rate: usize,
-    /// Newer models keep the rate in the low three bits of one byte. On the others it takes two
-    /// bytes, low byte first.
+    /// Newer models keep the rate in the low three bits of one byte, and what the byte after each
+    /// setting holds is not known. On the others each setting takes two bytes, low byte first.
     masked: bool,
 }
 
@@ -160,12 +160,15 @@ impl AsusLayout {
     /// ASUS's own software can ask for the DPI values instead, and that reply starts the same.
     /// Debounce and angle snapping follow the rate, so they have to make sense too.
     fn fits(&self, payload: &[u8]) -> bool {
-        let Some(&[_, rate_high, debounce, _, snapping]) =
+        let Some(&[_, _, debounce, _, snapping]) =
             payload.get(self.rate..).and_then(<[u8]>::first_chunk)
         else {
             return false;
         };
-        (self.masked || rate_high == 0) && debounce < ASUS_DEBOUNCE_TIMES && snapping <= 1
+        let high_bytes_are_zero = [1, 3, 5]
+            .iter()
+            .all(|i| payload.get(self.rate + i) == Some(&0));
+        (self.masked || high_bytes_are_zero) && debounce < ASUS_DEBOUNCE_TIMES && snapping <= 1
     }
 
     fn outcome(&self, payload: &[u8]) -> ProbeOutcome {

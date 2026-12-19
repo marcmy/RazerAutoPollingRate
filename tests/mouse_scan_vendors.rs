@@ -282,6 +282,43 @@ fn asus_rate_counts_only_next_to_valid_settings() {
 }
 
 #[test]
+fn asus_debounce_and_snapping_high_bytes_must_be_zero_on_unmasked_models() {
+    // They follow the rate at 3 and 5. The last case ends just before the second one.
+    let cases: [(u16, &[u8; 65], usize); 2] =
+        [(0x1845, &GLADIUS_REPLY, 9), (0x195C, &KERIS_REPLY, 13)];
+    // Each case waits out three tries, so they run side by side.
+    std::thread::scope(|scope| {
+        for (pid, reply, rate_at) in cases {
+            let mut debounce = reply.to_vec();
+            debounce[rate_at + 3] = 1;
+            let mut snapping = reply.to_vec();
+            snapping[rate_at + 5] = 1;
+            let short = reply[..rate_at + 5].to_vec();
+            for (name, bad) in [
+                ("debounce", debounce),
+                ("snapping", snapping),
+                ("short", short),
+            ] {
+                scope.spawn(move || {
+                    let (result, _) = asus(&asus_target(pid), &[&bad]);
+                    assert_eq!(result.outcome, ProbeOutcome::Unexpected, "{pid:04X} {name}");
+                });
+            }
+        }
+    });
+
+    // libratbag reads single bytes on these and does not say what the others hold.
+    let mut masked = KERIS_REPLY;
+    masked[16] = 1;
+    masked[18] = 1;
+    let (result, _) = asus(&asus_target(0x1A88), &[&masked]);
+    assert_eq!(result.outcome, rate(1000));
+    masked[0] = 0x03;
+    let (result, _) = asus(&omni_target(0x1AD7), &[&masked[..64]]);
+    assert_eq!(result.outcome, rate(1000));
+}
+
+#[test]
 fn asus_uses_only_suitable_collections_and_stops_at_the_first_rate() {
     let mut t = asus_target(0x195C);
     add_third(&mut t);
