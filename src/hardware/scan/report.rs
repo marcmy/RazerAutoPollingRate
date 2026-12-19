@@ -201,6 +201,16 @@ impl ScanReport {
         }
     }
 
+    /// The vendor and product ID.
+    pub fn ids(&self) -> (u16, u16) {
+        (self.vendor_id, self.product_id)
+    }
+
+    /// A command the app knows got no reply, and none gave a rate. The mouse may be asleep.
+    pub fn may_be_asleep(&self) -> bool {
+        self.rates().is_empty() && self.known_commands().any(|p| p.outcome == Outcome::NoReply)
+    }
+
     /// The different rates that were read, in the order they were read.
     fn rates(&self) -> Vec<u32> {
         let mut rates = Vec::new();
@@ -322,7 +332,7 @@ impl ScanReport {
     }
 
     /// What the user calls the mouse, or else what it calls itself.
-    fn display_name(&self) -> Option<&str> {
+    pub fn display_name(&self) -> Option<&str> {
         [Some(&self.model_name), self.product_name.as_ref()]
             .into_iter()
             .flatten()

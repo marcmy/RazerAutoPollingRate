@@ -4,6 +4,7 @@
 //! a report. They deliberately do not derive `Serialize`. `report.rs` makes the cleaned copies.
 
 mod clean;
+pub mod issue;
 pub mod layout;
 pub mod logitech;
 pub mod pulsar;

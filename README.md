@@ -36,7 +36,15 @@ The automatic backend currently supports:
 - **Pulsar X2 CrazyLight (VID `3710`, PID `5406`):** hardware-validated polling-rate control on interface 1 / Col05 using the 17-byte Nordic HID protocol. Turbo Mode is exposed only after the app successfully reads the setting from the detected CrazyLight, so firmware without that capability does not show the per-game Turbo option.
 - **CrazyLight over USB cable (VID `3710`, PID `3414` or `3524`):** shows the wired connection, estimated battery percentage and charging state. Cable support is currently read-only; automatic polling-rate and Turbo changes resume through the wireless dongle after unplugging the cable. The original `3414` model is limited to 1000 Hz; newer firmware's wired limits can differ.
 
-Unknown Pulsar product IDs are diagnostics-only and never receive protocol traffic.
+Unknown Pulsar product IDs are diagnostics-only and receive no protocol traffic, unless you choose to scan that mouse (see below).
+
+### My mouse isn't supported
+
+Open **Settings > Diagnostics** and choose **Scan my mouse**. It works with any brand and doesn't change any setting on the mouse:
+
+1. Move the mouse you want to scan, type its brand and model, and choose **Scan**. Automatic switching pauses until the scan ends.
+2. Check the report. It lists the mouse's IDs and interfaces, the settings reports it offers and, for Razer, Pulsar and Logitech, the answers to a few known read commands. Serial numbers, device paths and your user and computer names are removed where the app recognizes them.
+3. Choose **Open GitHub issue**. The app copies the report and opens a filled-in form in your browser. Nothing is sent until you submit it there, which needs a GitHub account.
 
 ## Tray Menu
 

@@ -29,6 +29,7 @@ use crate::platform::dialogs::{
     browse_executable_dialog, browse_folder_dialog, open_in_explorer, open_in_notepad,
 };
 use crate::tray::icons::polling_rate_color_rgb;
+use crate::ui::scan_view::{ScanServices, ScanView};
 use crate::ui::theme::{mix_rgb, AppPalette};
 use crate::ui::win32_host::{EguiWindowContent, WindowControl};
 
@@ -145,6 +146,9 @@ pub struct SettingsWindowContent {
     save_coord: SettingsSaveCoordinator,
     modal: Option<EditModalState>,
     icon_textures: HashMap<String, TextureHandle>,
+    scan_services: ScanServices,
+    /// Takes the place of the Diagnostics page while it is open.
+    scan_view: Option<ScanView>,
 
     bridge: Arc<SettingsSharedBridge>,
     on_action: Box<dyn Fn(SettingsUiAction)>,
@@ -158,6 +162,7 @@ impl SettingsWindowContent {
         bridge: Arc<SettingsSharedBridge>,
         config_ini_path: std::path::PathBuf,
         diagnostic_logs_dir: std::path::PathBuf,
+        scan_services: ScanServices,
         on_action: impl Fn(SettingsUiAction) + 'static,
     ) -> Self {
         let status_is_error = !snapshot.warnings.is_empty();
@@ -188,6 +193,8 @@ impl SettingsWindowContent {
             save_coord: SettingsSaveCoordinator::new(true),
             modal: None,
             icon_textures: HashMap::new(),
+            scan_services,
+            scan_view: None,
             bridge,
             on_action: Box::new(on_action),
             config_ini_path,
@@ -2003,6 +2010,12 @@ impl SettingsWindowContent {
     }
 
     fn render_diagnostics_page(&mut self, ui: &mut egui::Ui, palette: &AppPalette) {
+        if let Some(view) = &mut self.scan_view {
+            if view.ui(ui, palette, &self.runtime) {
+                self.scan_view = None;
+            }
+            return;
+        }
         let mut changed = false;
 
         let card_frame = || {
@@ -2064,6 +2077,30 @@ impl SettingsWindowContent {
                                 .size(12.0)
                                 .color(palette.danger),
                         );
+                    }
+                });
+            });
+
+            ui.add_space(12.0);
+
+            card_frame().show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(full_inner_w);
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.label(
+                        RichText::new("Mouse not supported?")
+                            .strong()
+                            .size(14.0)
+                            .color(palette.text_primary),
+                    );
+                    ui.label(
+                        RichText::new("Scan it and send us a report so we can add it.")
+                            .size(12.0)
+                            .color(palette.text_muted),
+                    );
+                    ui.add_space(4.0);
+                    if ui.button("Scan my mouse").clicked() {
+                        self.scan_view = Some(ScanView::new(self.scan_services.clone()));
                     }
                 });
             });
@@ -2651,6 +2688,8 @@ impl EguiWindowContent for SettingsWindowContent {
     }
 
     fn on_closed(&mut self) {
+        // Cancels a running scan.
+        self.scan_view = None;
         (self.on_action)(SettingsUiAction::WindowClosed);
     }
 }
