@@ -365,6 +365,27 @@ fn a_report_id_in_front_of_the_serial_stays() {
 }
 
 #[test]
+fn a_report_id_in_front_of_a_long_repeating_serial_stays() {
+    for serial in [
+        "1212121212123",
+        "12345123456789",
+        "000001000001234",
+        "ABABABABABABAB",
+    ] {
+        let blanked = vec!["XX"; 2 * serial.len()].join(" ");
+        let shown = redact(&[&[0][..], &utf16(serial)].concat(), Some(serial));
+        assert_eq!(shown, format!("00 {blanked}"), "{serial}");
+    }
+    // Whether or not the mouse leaves the separators out.
+    let serial = "ABABABAB-ABABAB";
+    for sent in [serial, "ABABABABABABAB"] {
+        let blanked = vec!["XX"; 2 * sent.len()].join(" ");
+        let shown = redact(&[&[0][..], &utf16(sent)].concat(), Some(serial));
+        assert_eq!(shown, format!("00 {blanked}"), "{sent}");
+    }
+}
+
+#[test]
 fn a_serial_without_visible_characters_is_not_looked_for() {
     assert_eq!(
         redact(&[0, 0, 0, 0, 0, 0], Some("\0\0\0\0")),
@@ -374,6 +395,9 @@ fn a_serial_without_visible_characters_is_not_looked_for() {
         redact(&[1, 2, 3, 4], Some("\u{1}\u{2}\u{3}\u{4}")),
         "01 02 03 04"
     );
+    // Nor is what is left of one without its separators.
+    let serial = Some("-\u{1}\u{2}\u{3}\u{4}");
+    assert_eq!(redact(&[7, 1, 2, 3, 4, 7], serial), "07 01 02 03 04 07");
 }
 
 #[test]
@@ -401,6 +425,74 @@ fn separators_in_the_serial_do_not_hide_its_raw_bytes() {
     for serial in ["AB-12-CD-34", "ab:12:cd:34", "AB12 CD34"] {
         let shown = redact(&[1, 0xAB, 0x12, 0xCD, 0x34, 2], Some(serial));
         assert_eq!(shown, "01 XX XX XX XX 02", "{serial}");
+    }
+}
+
+#[test]
+fn a_serial_is_found_without_its_separators() {
+    let xx = |count| vec!["XX"; count].join(" ");
+    let mut request = razer();
+    for serial in [
+        "AB-12-CD-34-EF",
+        "ab:12:cd:34:ef",
+        "AB12 CD34 EF",
+        "AB-12:CD 34EF",
+    ] {
+        for text in [SERIAL, "ab12cd34ef", serial] {
+            for sent in [text.as_bytes().to_vec(), utf16(text)] {
+                let shown = redact(&[&[1, 2][..], &sent, &[3, 3]].concat(), Some(serial));
+                assert_eq!(shown, format!("01 02 {} 03 03", xx(sent.len())), "{serial}");
+            }
+        }
+        // A piece anywhere, and shorter ones where the reply begins or ends.
+        for (reply, expected) in [
+            (&b"\x01B12CD3\x02"[..], format!("01 {} 02", xx(6))),
+            (b"\x01AB12", format!("01 {}", xx(4))),
+            (b"34EF\x01", format!("{} 01", xx(4))),
+            (b"\x0112CD3\x02", "01 31 32 43 44 33 02".to_string()),
+        ] {
+            assert_eq!(redact(reply, Some(serial)), expected, "{serial}");
+        }
+        request.target.serial_number = Some(serial.to_string());
+        for (name, expected) in [
+            ("Mouse AB12CD34EF", format!("Mouse {REMOVED}")),
+            ("Mouse (ab12cd34ef) X", format!("Mouse ({REMOVED}) X")),
+            ("Mouse AB12CD3", format!("Mouse {REMOVED}")),
+            ("2CD34EF Mouse", format!("{REMOVED} Mouse")),
+            ("Mouse B12CD34 X", "Mouse B12CD34 X".to_string()),
+        ] {
+            request.model_name = name.to_string();
+            assert_eq!(
+                json(&report(&request, &[]))["modelName"],
+                expected,
+                "{serial}"
+            );
+        }
+    }
+    // Too short without them.
+    assert_eq!(redact(b"AB1", Some("A-B-1")), "41 42 31");
+    assert_eq!(
+        redact(b"\x01AB12\x02", Some("A-B-1-2")),
+        format!("01 {} 02", xx(4))
+    );
+}
+
+#[test]
+fn raw_pieces_of_mostly_zeros_stay() {
+    let reply = [0x00, 0x02, 0x1F, 0x00, 0x00, 0x00, 0x01, 0x00, 0x85];
+    for (serial, raw) in [
+        ("000000000001", &[0, 0, 0, 0, 0, 1][..]),
+        ("0000000000010000", &[0, 0, 0, 0, 0, 1, 0, 0]),
+    ] {
+        assert_eq!(redact(&reply, Some(serial)), hex(&reply), "{serial}");
+        let whole = redact(&[&[2][..], raw, &[0x85]].concat(), Some(serial));
+        let blanked = vec!["XX"; raw.len()].join(" ");
+        assert_eq!(whole, format!("02 {blanked} 85"), "{serial}");
+    }
+    // Two zeros are not too many.
+    for piece in [[0x12, 0x00, 0x00, 0x34], [0x00, 0x00, 0x34, 0x56]] {
+        let shown = redact(&[&[1][..], &piece, &[2]].concat(), Some("AB1200003456"));
+        assert_eq!(shown, "01 XX XX XX XX 02");
     }
 }
 

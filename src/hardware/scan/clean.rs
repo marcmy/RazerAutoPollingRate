@@ -10,6 +10,8 @@ const MIN_PRIVATE_LEN: usize = 4;
 /// text, and bytes of its raw form.
 const TEXT_PIECE: usize = 6;
 const RAW_PIECE: usize = 4;
+/// What can stand between the characters of a serial number without being part of it.
+const SERIAL_SEPARATORS: [char; 3] = ['-', ':', ' '];
 const REMOVED: &str = "[removed]";
 const ZERO_WIDTH_SPACE: char = '\u{200B}';
 
@@ -202,8 +204,11 @@ fn without_invisible(text: &str) -> String {
 }
 
 /// The serial number in every form it is looked for. All empty when there is nothing to blank.
+///
+/// Separators that Windows reports may be missing in what the mouse sends. Not the other way
+/// round: a copy with separators that Windows doesn't report is not found as a whole.
 pub(super) struct SerialForms {
-    /// As it is and without its invisible characters.
+    /// As it is and without its invisible characters, each with and without its separators.
     text: Vec<TextForm>,
     raw: Option<(Vec<u8>, Pieces<u8, RAW_PIECE>)>,
 }
@@ -231,7 +236,7 @@ impl TextForm {
             }
         }
         Self {
-            pieces: Pieces::new(&folded),
+            pieces: Pieces::new(&folded, |_| true),
             split: [
                 SplitCharacters::new(&spellings, View::of_utf8, |c| c.to_string().into_bytes()),
                 SplitCharacters::new(&spellings, |bytes| View::of_utf16(bytes, 0), utf16_bytes),
@@ -246,14 +251,19 @@ impl SerialForms {
         let original = serial.unwrap_or("").trim();
         let visible = without_invisible(original);
         let mut text: Vec<TextForm> = Vec::new();
-        for form in [original, visible.trim()] {
+        let joined = [original, &visible].map(|form| form.replace(SERIAL_SEPARATORS, ""));
+        for form in [original, visible.trim(), joined[0].trim(), joined[1].trim()] {
             let known = text.iter().any(|known| known.folded == folded(form));
-            if form.chars().count() >= MIN_PRIVATE_LEN && !visible.trim().is_empty() && !known {
+            let is_visible = !without_invisible(form).trim().is_empty();
+            if form.chars().count() >= MIN_PRIVATE_LEN && is_visible && !known {
                 text.push(TextForm::new(form));
             }
         }
         let raw = raw_serial(&visible).map(|raw| {
-            let pieces = Pieces::new(&raw);
+            // Mostly zeros is what ordinary replies are made of.
+            let says_enough =
+                |run: &[u8; RAW_PIECE]| run.iter().filter(|&&byte| byte == 0).count() <= 2;
+            let pieces = Pieces::new(&raw, says_enough);
             (raw, pieces)
         });
         Self { text, raw }
@@ -274,7 +284,7 @@ impl SerialForms {
             }
             for form in &self.text {
                 for split in &form.split {
-                    split.mark(&mut private, bytes, &form.folded);
+                    split.mark(&mut private, bytes, &form.folded, &self.text);
                 }
             }
         }
@@ -288,7 +298,8 @@ impl SerialForms {
     }
 }
 
-/// Every run of `N` items of a serial number, except those of one repeated item, like padding.
+/// Every run of `N` items of a serial number, except those of one repeated item, like padding,
+/// and those that say too little for another reason.
 struct Pieces<T, const N: usize> {
     runs: HashSet<[T; N]>,
     /// By the low byte of an item: whether the serial number can have it. Almost no other item
@@ -297,12 +308,13 @@ struct Pieces<T, const N: usize> {
 }
 
 impl<T: Copy + Eq + Hash + Into<u32>, const N: usize> Pieces<T, N> {
-    fn new(serial: &[T]) -> Self {
+    fn new(serial: &[T], says_enough: impl Fn(&[T; N]) -> bool) -> Self {
         let mut common = [false; 256];
         for &item in serial {
             common[low_byte(item)] = true;
         }
-        let runs = serial.array_windows().filter(|run| !is_uniform(*run));
+        let runs = serial.array_windows();
+        let runs = runs.filter(|run| !is_uniform(*run) && says_enough(run));
         Self {
             runs: runs.copied().collect(),
             common,
@@ -335,7 +347,7 @@ fn low_byte<T: Into<u32>>(item: T) -> usize {
 /// The bytes that six or more hex digits stand for, however they are separated, unless the bytes
 /// are all the same: a run of zeros is no identifier, and is in almost every reply.
 fn raw_serial(serial: &str) -> Option<Vec<u8>> {
-    let mut digits = serial.replace(['-', ':', ' '], "");
+    let mut digits = serial.replace(SERIAL_SEPARATORS, "");
     if digits.len() < 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
@@ -438,9 +450,13 @@ impl SplitCharacters {
     }
 
     /// Marks the piece with what is left of the split character, which counts as a whole one.
-    fn mark(&self, private: &mut [bool], bytes: &[u8], serial: &[char]) {
+    /// Not next to a whole copy of any of the `forms`: there it is no part of the serial number.
+    fn mark(&self, private: &mut [bool], bytes: &[u8], serial: &[char], forms: &[TextForm]) {
         // Longer pieces are found without this, so only the characters nearby matter.
         const NEARBY: usize = 4 * TEXT_PIECE;
+        // Enough bytes for a whole copy, as no character takes more than four.
+        let longest = forms.iter().map(|form| form.folded.len()).max();
+        let window = NEARBY.max(4 * longest.unwrap_or(0));
         let same = |pair: &(&char, &char)| pair.0 == pair.1;
         // `known` whole characters are next to it, and that may be all there is in the serial or
         // in the reply.
@@ -453,17 +469,16 @@ impl SplitCharacters {
                 // Read from where a UTF-16 character begins: the cut is an even distance away.
                 let from = whole
                     .len()
-                    .saturating_sub(NEARBY)
+                    .saturating_sub(window)
                     .max(whole.len() % self.unit);
                 let view = (self.read)(&whole[from..]);
-                for &at in places {
+                let is_copy = forms.iter().any(|form| view.chars.ends_with(&form.folded));
+                let near = &view.chars[view.chars.len().saturating_sub(NEARBY)..];
+                for &at in places.iter().filter(|_| !is_copy) {
                     let before = serial[..at].iter().rev();
-                    let known = view.chars.iter().rev().zip(before).take_while(same).count();
+                    let known = near.iter().rev().zip(before).take_while(same).count();
                     let is_all = known == at || known == view.chars.len();
-                    if !view.chars.ends_with(serial)
-                        && is_private(known, is_all)
-                        && !is_uniform(&serial[at - known..=at])
-                    {
+                    if is_private(known, is_all) && !is_uniform(&serial[at - known..=at]) {
                         let start = view.sources[view.chars.len() - known].0;
                         private[from + start..].fill(true);
                     }
@@ -472,15 +487,16 @@ impl SplitCharacters {
 
             let (rest, whole) = bytes.split_at(part);
             if let Some(places) = self.last_bytes.get(rest) {
-                let view = (self.read)(&whole[..whole.len().min(NEARBY)]);
-                for &at in places {
+                let view = (self.read)(&whole[..whole.len().min(window)]);
+                let is_copy = forms
+                    .iter()
+                    .any(|form| view.chars.starts_with(&form.folded));
+                let near = &view.chars[..view.chars.len().min(NEARBY)];
+                for &at in places.iter().filter(|_| !is_copy) {
                     let after = &serial[at + 1..];
-                    let known = view.chars.iter().zip(after).take_while(same).count();
+                    let known = near.iter().zip(after).take_while(same).count();
                     let is_all = known == after.len() || known == view.chars.len();
-                    if !view.chars.starts_with(serial)
-                        && is_private(known, is_all)
-                        && !is_uniform(&serial[at..=at + known])
-                    {
+                    if is_private(known, is_all) && !is_uniform(&serial[at..=at + known]) {
                         private[..part + view.sources[known - 1].1].fill(true);
                     }
                 }
