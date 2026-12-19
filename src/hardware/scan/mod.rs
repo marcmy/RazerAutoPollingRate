@@ -3,6 +3,7 @@
 //! `ScanTarget` and `ScanCollection` hold device paths and serial numbers, which must never reach
 //! a report. They deliberately do not derive `Serialize`. `report.rs` makes the cleaned copies.
 
+mod clean;
 pub mod layout;
 pub mod logitech;
 pub mod pulsar;
