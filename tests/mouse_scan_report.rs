@@ -221,6 +221,64 @@ fn redact_blanks_overlapping_and_cut_copies() {
     assert_eq!(redact(&cut, Some(SERIAL)), ["XX"; 19].join(" "));
 }
 
+/// The case of some letters changes how many bytes or characters they take.
+#[test]
+fn serials_are_found_whatever_their_characters() {
+    for (serial, copies) in [
+        ("ÄäB12x", &["ÄäB12x", "ääb12X", "ÄÄB12X"][..]),
+        ("AB\u{1}12CD", &["AB\u{1}12CD", "ab\u{1}12cd", "AB12CD"]),
+        ("Straße9", &["Straße9", "STRASSE9", "strasse9"]),
+        ("İx12\u{212A}", &["İx12\u{212A}", "i\u{307}X12k"]),
+        ("ŉab\u{200B}1", &["ŉab\u{200B}1", "ŉAB1"]),
+    ] {
+        for copy in copies {
+            for form in [copy.as_bytes().to_vec(), utf16(copy)] {
+                let blank = vec!["XX"; form.len()].join(" ");
+                let shown = redact(&form, Some(serial));
+                assert_eq!(shown, blank, "{serial:?} as {copy:?}");
+                // Neither where it starts nor the bytes around it matter.
+                for (before, after) in [(&[0x08][..], &[0x01, 0xFF][..]), (&[0xC3, 0xFF], &[])] {
+                    let shown = redact(&[before, &form, after].concat(), Some(serial));
+                    let expected = format!("{} {blank} {}", hex(before), hex(after));
+                    assert_eq!(shown, expected.trim(), "{serial:?} as {copy:?}");
+                }
+            }
+            let mut request = razer();
+            request.target.serial_number = Some(serial.to_string());
+            request.model_name = format!("Mouse {copy}, new");
+            assert_eq!(
+                json(&report(&request, &[]))["modelName"],
+                format!("Mouse {REMOVED}, new"),
+                "{serial:?} as {copy:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_reply_that_is_one_piece_of_the_serial_is_blanked() {
+    let serial = "AB12CD34EF56GH";
+    let wide = utf16(serial);
+    for start in 0..=wide.len() - 16 {
+        let piece = &wide[start..start + 16];
+        assert_eq!(redact(piece, Some(serial)), ["XX"; 16].join(" "), "{start}");
+    }
+    assert_eq!(redact(b"12cd3", Some(serial)), ["XX"; 5].join(" "));
+    let raw = [0x12, 0xCD, 0x34, 0xEF];
+    assert_eq!(redact(&raw, Some("AB12CD34EF56")), "XX XX XX XX");
+    // Too short to identify anybody, or nothing but zeros.
+    assert_eq!(redact(b"12c", Some(serial)), "31 32 63");
+    assert_eq!(redact(&[0; 4], Some("120000000034")), "00 00 00 00");
+}
+
+#[test]
+fn separators_in_the_serial_do_not_hide_its_raw_bytes() {
+    for serial in ["AB-12-CD-34", "ab:12:cd:34", "AB12 CD34"] {
+        let shown = redact(&[1, 0xAB, 0x12, 0xCD, 0x34, 2], Some(serial));
+        assert_eq!(shown, "01 XX XX XX XX 02", "{serial}");
+    }
+}
+
 #[test]
 fn redact_leaves_what_identifies_nobody() {
     assert_eq!(redact(&[0x00, 0xAB, 0x0F], None), "00 AB 0F");
@@ -390,6 +448,24 @@ fn profile_folders_are_removed_for_any_drive_and_user() {
         );
     }
     assert_eq!(cleaned_error("2 users: ok"), "2 users: ok");
+    for (text, expected) in [
+        (r"C:\Users\jo,hn\log", r"#\log"),
+        (r"C:\Users\[al]\log", r"#\log"),
+        (r"C:\Users\a;b=c+d\log", r"#\log"),
+        (r"C:\Users\[al]", "#"),
+        (r"C:\Users\bob, code 5", "#, code 5"),
+        ("C:\\Users\\bob\nfailed", "# failed"),
+        (r"(\\nas01\Users\bob\log)", r"(#\log)"),
+        (r"at \\\\nas01\\Users\\bob\\log", r"at #\\log"),
+        (r"at //nas01/c$/Users/bob/log", "at #/log"),
+        (r"D:\work\Users\bob\log", r"D:\work#\log"),
+    ] {
+        assert_eq!(
+            cleaned_error(text),
+            expected.replace('#', REMOVED),
+            "{text}"
+        );
+    }
 }
 
 #[test]
@@ -398,14 +474,40 @@ fn user_and_computer_names_are_removed() {
         cleaned_error("planted user on planted-pc, D:\\Profiles\\Planted User\\x"),
         format!("{REMOVED} on {REMOVED}, D:\\Profiles\\{REMOVED}\\x")
     );
-    // A short name is part of many words, so only the whole word counts.
-    let mut request = razer();
-    request.current_app_error = Some("al failed at C:\\al\\x (Al)".to_string());
-    let report = ScanReport::with_private_names(&request, &[], &["Al".to_string(), String::new()]);
-    assert_eq!(
-        json(&report)["currentAppError"],
-        format!("{REMOVED} failed at C:\\{REMOVED}\\x ({REMOVED})")
-    );
+    // Any name counts only where no letter or digit touches it.
+    for (name, text, expected) in [
+        (
+            "Al",
+            "al failed at C:\\al\\x (Al)",
+            "# failed at C:\\#\\x (#)",
+        ),
+        ("J.D", "user j.d, J.D2 xJ.D J.D", "user #, J.D2 xJ.D #"),
+        ("A-B", "A-B_log on a-b", "#_log on #"),
+        (
+            "Zed",
+            "user Zed\nfailed; Zed\tnext\r\nzed",
+            "user # failed; # next #",
+        ),
+        ("Zed", "a\u{1}Zed\u{2}b Z\u{200B}ed", "a # b #"),
+        ("Z🖱\u{FE0F}d", "at z🖱\u{FE0F}D, Z🖱d", "at #, #"),
+        ("Z🖱d", "at Z🖱\u{FE0F}d", "at #"),
+        ("test", "fastest latest test", "fastest latest #"),
+        ("razer", "razerhid.dll razer.dll", "razerhid.dll #.dll"),
+        ("Straße", "in STRASSE.", "in #."),
+        // Single letters and missing names are not looked for.
+        ("a", "a b", "a b"),
+        ("", "a b", "a b"),
+        ("\u{200B}", "a b", "a b"),
+    ] {
+        let mut request = razer();
+        request.current_app_error = Some(text.to_string());
+        let report = ScanReport::with_private_names(&request, &[], &[name.to_string()]);
+        assert_eq!(
+            json(&report)["currentAppError"],
+            expected.replace('#', REMOVED),
+            "{name:?} in {text:?}"
+        );
+    }
 }
 
 #[test]
@@ -435,13 +537,13 @@ fn shortening_never_leaves_part_of_a_private_value() {
 #[test]
 fn clean_text_keeps_one_harmless_line() {
     let name = "X``` @marcmy\n# hi 🖱";
-    assert_eq!(clean_text(name, 100), "X''' @\u{200B}marcmy# hi 🖱");
+    assert_eq!(clean_text(name, 100), "X''' @\u{200B}marcmy # hi 🖱");
     assert_eq!(
         clean_text(
             "a\r\tb\u{202E}c\u{200B}d\u{2066}e\u{FEFF}f\u{2028}g\u{85}h\u{E0041}",
             100
         ),
-        "abcdefgh"
+        "a bcdef g h"
     );
     assert_eq!(clean_text("@\u{200B}x", 100), "@\u{200B}x");
     assert_eq!(clean_text("🖱🖱🖱", 2), "🖱🖱");
