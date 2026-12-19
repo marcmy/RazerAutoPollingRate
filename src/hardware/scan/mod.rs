@@ -9,7 +9,7 @@ pub mod logitech;
 pub mod pulsar;
 pub mod razer;
 pub mod report;
-pub mod vendor_tables;
+pub mod settings_reports;
 pub mod wire;
 
 use serde::Serialize;
@@ -81,10 +81,9 @@ pub enum Protocol {
     RazerHyperPolling,
     RazerClassic,
     LogitechHidpp,
-    Asus,
     PulsarNordic,
-    SinoWealth,
-    Roccat,
+    /// Whatever settings reports the mouse declares, read without knowing what they mean.
+    SettingsReports,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,7 +177,7 @@ pub enum ScanEvent {
 
 type Reader = fn(&mut GuardedIo<'_>, &ScanTarget) -> Result<Vec<ProbeResult>, ScanIoError>;
 
-/// The reader for a brand, and the protocols it tries. `None` means nothing may be sent.
+/// The reader for a brand, and the protocols it tries. `None` means no command may be sent.
 fn reader_for(vendor_id: u16) -> Option<(&'static [Protocol], Reader)> {
     Some(match vendor_id {
         RAZER_VENDOR_ID => (
@@ -187,14 +186,12 @@ fn reader_for(vendor_id: u16) -> Option<(&'static [Protocol], Reader)> {
         ),
         CRAZYLIGHT_VENDOR_ID => (&[Protocol::PulsarNordic], pulsar::probe),
         0x046D => (&[Protocol::LogitechHidpp], logitech::probe),
-        0x0B05 => (&[Protocol::Asus], vendor_tables::probe_asus),
-        0x258A | 0x3794 => (&[Protocol::SinoWealth], vendor_tables::probe_sinowealth),
-        0x1E7D => (&[Protocol::Roccat], vendor_tables::probe_roccat),
         _ => return None,
     })
 }
 
-/// Tries the known read commands for the mouse's brand and reports what came back.
+/// Tries the known read commands for the mouse's brand, reads the settings reports it declares,
+/// and reports what came back.
 pub fn run_scan(
     hid: &dyn HidPlatform,
     request: ScanRequest,
@@ -209,7 +206,7 @@ pub fn run_scan(
     }
     on_event(ScanEvent::Identified);
     on_event(ScanEvent::LayoutRead);
-    let last = match try_known_commands(hid, &request.target, cancel, on_event) {
+    let last = match collect(hid, &request.target, cancel, on_event) {
         Ok(probes) => ScanEvent::Finished(Box::new(ScanReport::new(&request, &probes))),
         Err(error) => ScanEvent::Failed(
             match error {
@@ -223,7 +220,7 @@ pub fn run_scan(
     on_event(last);
 }
 
-fn try_known_commands(
+fn collect(
     hid: &dyn HidPlatform,
     target: &ScanTarget,
     cancel: &CancelFlag,
@@ -232,13 +229,18 @@ fn try_known_commands(
     if cancel.is_cancelled() {
         return Err(ScanIoError::Cancelled);
     }
+    let mut io = GuardedIo::new(hid, target, cancel.clone());
     let mut probes = Vec::new();
     if let Some((protocols, read)) = reader_for(target.vendor_id) {
         // One reader can try several protocols, and doesn't say when it moves on.
         for &protocol in protocols {
             on_event(ScanEvent::Trying(protocol));
         }
-        probes = read(&mut GuardedIo::new(hid, target, cancel.clone()), target)?;
+        probes = read(&mut io, target)?;
+    }
+    if settings_reports::readable(target).next().is_some() {
+        on_event(ScanEvent::Trying(Protocol::SettingsReports));
+        probes.extend(settings_reports::probe(&mut io, target)?);
     }
     // The user may have cancelled after the last request.
     if cancel.is_cancelled() {

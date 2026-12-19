@@ -1,4 +1,4 @@
-//! The scan's verdict, its report and `run_scan`, against the fake device. Every private value in
+//! The scan's report and `run_scan`, against the fake device. Every private value in
 //! here is made up.
 
 mod common;
@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use common::scan_fixtures::{collection, fake, mouse_path, target, wire_target};
 use common::scripted_hid::ScriptedHid;
-use razerautopollingrate::hardware::scan::report::{clean_text, redact, ScanReport, Verdict};
+use razerautopollingrate::hardware::scan::report::{clean_text, redact, ScanReport};
 use razerautopollingrate::hardware::scan::wire::CancelFlag;
 use razerautopollingrate::hardware::scan::{
     run_scan, HidppSummary, ProbeOutcome, ProbeResult, Protocol, ScanEvent, ScanRequest, ScanTarget,
@@ -98,87 +98,6 @@ fn utf16(text: &str) -> Vec<u8> {
 fn hex(bytes: &[u8]) -> String {
     let bytes: Vec<String> = bytes.iter().map(|b| format!("{b:02X}")).collect();
     bytes.join(" ")
-}
-
-// ---------------------------------------------------------------------------------------------
-// Verdict
-// ---------------------------------------------------------------------------------------------
-
-#[test]
-fn verdict_table() {
-    use Protocol::{LogitechHidpp, RazerClassic, RazerHyperPolling};
-    use Verdict::{IdentifiedOnly, PromisingClues, ReadyToAdd};
-    let one = |outcome, reply: &[u8]| vec![probe(RazerHyperPolling, outcome, vec![reply.to_vec()])];
-    let cases = [
-        ("nothing tried", vec![], IdentifiedOnly),
-        ("a rate", vec![rate(RazerHyperPolling, 500)], ReadyToAdd),
-        (
-            "a rate after a failure",
-            vec![
-                probe(RazerHyperPolling, ProbeOutcome::NotSupported, vec![]),
-                rate(RazerClassic, 500),
-            ],
-            ReadyToAdd,
-        ),
-        (
-            "the same rate twice",
-            vec![rate(LogitechHidpp, 500), rate(LogitechHidpp, 500)],
-            ReadyToAdd,
-        ),
-        (
-            "different rates",
-            vec![rate(LogitechHidpp, 500), rate(LogitechHidpp, 1000)],
-            PromisingClues,
-        ),
-        ("an answer", one(answered("busy"), &[]), PromisingClues),
-        (
-            "not supported",
-            one(ProbeOutcome::NotSupported, &[]),
-            PromisingClues,
-        ),
-        (
-            "unexpected data",
-            one(ProbeOutcome::Unexpected, &[0, 0, 7]),
-            PromisingClues,
-        ),
-        (
-            "only a report ID",
-            one(ProbeOutcome::Unexpected, &[5, 0, 0]),
-            IdentifiedOnly,
-        ),
-        (
-            "unexpected without data",
-            vec![probe(RazerHyperPolling, ProbeOutcome::Unexpected, vec![])],
-            IdentifiedOnly,
-        ),
-        (
-            "silence",
-            one(ProbeOutcome::NoReply, &[0, 7]),
-            IdentifiedOnly,
-        ),
-        ("a failure", one(failed("x"), &[0, 7]), IdentifiedOnly),
-        // Logitech replies are payloads, with no report ID in front.
-        (
-            "a Logitech payload",
-            vec![probe(
-                LogitechHidpp,
-                ProbeOutcome::Unexpected,
-                vec![vec![3, 0, 0]],
-            )],
-            PromisingClues,
-        ),
-    ];
-    for (what, probes, expected) in cases {
-        let report = report(&razer(), &probes);
-        assert_eq!(report.verdict(), expected, "{what}");
-        let wording = match expected {
-            ReadyToAdd => "Ready to add",
-            PromisingClues => "Promising clues",
-            IdentifiedOnly => "Identified only",
-        };
-        assert!(report.summary().starts_with(wording), "{what}");
-        assert_eq!(json(&report)["verdict"], wording, "{what}");
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -413,7 +332,11 @@ fn long_serials_and_many_replies_stay_fast() {
     let started = Instant::now();
     report(
         &request,
-        &[probe(Protocol::Asus, ProbeOutcome::Unexpected, replies)],
+        &[probe(
+            Protocol::PulsarNordic,
+            ProbeOutcome::Unexpected,
+            replies,
+        )],
     );
     let took = started.elapsed();
     println!("took {took:?}");
@@ -557,7 +480,6 @@ fn report_never_contains_planted_private_values() {
         ),
     ];
     let report = report(&request, &probes);
-    let entry = report.suggested_razer_entry().expect("an entry");
 
     let mut secrets: Vec<String> = [
         SERIAL,
@@ -588,7 +510,6 @@ fn report_never_contains_planted_private_values() {
         report.to_json(),
         report.to_markdown(),
         report.summary(),
-        entry,
         format!("{report:?}"),
     ];
     for output in outputs {
@@ -629,7 +550,7 @@ fn device_paths_are_removed_in_every_form() {
             format!("CreateFileW({REMOVED}) failed (Win32Error=5)"),
         );
         let probes = [probe(
-            Protocol::Asus,
+            Protocol::PulsarNordic,
             failed(&format!("\"{path}\": denied")),
             vec![],
         )];
@@ -972,7 +893,7 @@ fn size_limit_holds_without_any_replies_to_drop() {
     let json = json(&report);
     assert!(report.summary().chars().count() <= 600);
     let listed = json["probes"].as_array().unwrap();
-    // The probe behind the verdict is the last to go, and the report says what is missing.
+    // The probe with a rate is the last to go, and the report says what is missing.
     assert_eq!(listed.last().unwrap()["outcome"]["hz"], 500);
     assert_eq!(listed[0]["logitech"]["featuresComplete"], false);
     assert_eq!(json["probesOmitted"], 302 - listed.len());
@@ -982,7 +903,7 @@ fn size_limit_holds_without_any_replies_to_drop() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Summary and suggested entry
+// Summary
 // ---------------------------------------------------------------------------------------------
 
 #[test]
@@ -994,8 +915,9 @@ fn summary_says_untested_on_hardware() {
     let summary = |probes: &[ProbeResult]| report(&razer(), probes).summary();
     assert_eq!(
         summary(&[tested.clone()]),
-        "Ready to add: `Example Mouse` (1532:0F0F). Its polling rate was read as 1000 Hz. \
-         Protocol: Razer HyperPolling. The app already has code for this protocol."
+        "`Example Mouse` (1532:0F0F). Its polling rate was read as 1000 Hz. \
+         Protocol: Razer HyperPolling. It declares no settings reports to read. The app already has code \
+         for this protocol."
     );
     for outcome in [
         ProbeOutcome::Rate { hz: 500 },
@@ -1003,7 +925,7 @@ fn summary_says_untested_on_hardware() {
         ProbeOutcome::NotSupported,
         ProbeOutcome::Unexpected,
     ] {
-        let probes = [probe(Protocol::Asus, outcome, vec![vec![0, 1]])];
+        let probes = [probe(Protocol::PulsarNordic, outcome, vec![vec![0, 1]])];
         assert!(summary(&probes).contains(UNTESTED), "{probes:?}");
     }
     // It is about the protocol that gave the result, not one that only failed before it.
@@ -1021,7 +943,7 @@ fn summary_claims_no_more_than_the_probes_showed() {
         failed("x"),
     ] {
         for reply in [vec![0, 0], vec![0, 9]] {
-            let probes = [probe(Protocol::Asus, outcome.clone(), vec![reply])];
+            let probes = [probe(Protocol::PulsarNordic, outcome.clone(), vec![reply])];
             let summary = report(&razer(), &probes).summary();
             assert!(
                 !summary.contains("was read as") && !summary.contains(" Hz"),
@@ -1031,59 +953,17 @@ fn summary_claims_no_more_than_the_probes_showed() {
     }
     let none = report(&razer(), &[]).summary();
     assert!(none.contains("none was tried"), "{none}");
-    let silent = probe(Protocol::Asus, ProbeOutcome::NoReply, vec![]);
+    let silent = probe(Protocol::PulsarNordic, ProbeOutcome::NoReply, vec![]);
     let silent = report(&razer(), &[silent]).summary();
     assert!(silent.contains("did not reply"), "{silent}");
-    let rates = [rate(Protocol::Asus, 500), rate(Protocol::Asus, 1000)];
+    let rates = [
+        rate(Protocol::PulsarNordic, 500),
+        rate(Protocol::PulsarNordic, 1000),
+    ];
     let both = report(&razer(), &rates).summary();
     assert!(
         both.contains("500 Hz, 1000 Hz") && both.contains("isn't clear"),
         "{both}"
-    );
-}
-
-#[test]
-fn suggested_entry_uses_the_answering_interface() {
-    let mut request = razer();
-    request.model_name = "Razer \"Odd\\ {} Mouse".to_string();
-    let probes = [
-        ProbeResult {
-            interface: Some(0),
-            ..probe(Protocol::RazerHyperPolling, ProbeOutcome::NoReply, vec![])
-        },
-        ProbeResult {
-            interface: Some(3),
-            ..rate(Protocol::RazerHyperPolling, 1000)
-        },
-    ];
-    let entry = r#"RazerDeviceSpec {
-    product_id: 0x0F0F,
-    model: RazerModel::TODO_NEW_VARIANT, // placeholder: add a variant
-    name: "Razer \"Odd\\ {} Mouse",
-    is_8k_compatible: false, // unknown: please confirm
-    interface_index: 0x03,
-},"#;
-    let report_ = report(&request, &probes);
-    assert_eq!(report_.suggested_razer_entry().as_deref(), Some(entry));
-    assert_eq!(json(&report_)["suggestedRazerEntry"], entry);
-
-    let entry_for = |request: &ScanRequest, probe: ProbeResult| {
-        report(request, &[probe]).suggested_razer_entry()
-    };
-    assert_eq!(
-        entry_for(&request, rate(Protocol::RazerClassic, 1000)),
-        None
-    );
-    let mut nowhere = rate(Protocol::RazerHyperPolling, 1000);
-    nowhere.interface = None;
-    assert_eq!(entry_for(&request, nowhere), None);
-    let clue = probe(Protocol::RazerHyperPolling, answered("busy"), vec![]);
-    assert_eq!(entry_for(&request, clue), None);
-    // Already listed.
-    request.target.product_id = 0x00C1;
-    assert_eq!(
-        entry_for(&request, rate(Protocol::RazerHyperPolling, 1000)),
-        None
     );
 }
 
@@ -1130,11 +1010,7 @@ fn run_scan_only_tries_the_protocols_for_that_vendor() {
             &[Protocol::RazerHyperPolling, Protocol::RazerClassic][..],
         ),
         (0x046D, 0xC094, &[Protocol::LogitechHidpp]),
-        (0x0B05, 0x1816, &[Protocol::Asus]),
         (0x3710, 0x0F0F, &[Protocol::PulsarNordic]),
-        (0x258A, 0x0027, &[Protocol::SinoWealth]),
-        (0x3794, 0xA000, &[Protocol::SinoWealth]),
-        (0x1E7D, 0x2E22, &[Protocol::Roccat]),
         (0x1038, 0x1234, &[]),
     ] {
         // Only a mouse collection without reports, so that no reader has anything to wait for.
@@ -1147,11 +1023,18 @@ fn run_scan_only_tries_the_protocols_for_that_vendor() {
         assert!(matches!(events.last(), Some(ScanEvent::Finished(_))));
         assert!(hid.sent().is_empty());
     }
-    // Nothing is sent to an unknown brand, whatever reports it has.
+    // No command is sent to an unknown brand, whatever reports it has.
     let target = wire_target(0x1038, 0x1234);
     let hid = fake(&target);
-    events(&hid, &target, &CancelFlag::default());
-    assert!(hid.sent().is_empty() && hid.opened().is_empty());
+    hid.on_feature(&[], &[0x04, 0x01]);
+    let events = events(&hid, &target, &CancelFlag::default());
+    assert_eq!(tried(&events), [Protocol::SettingsReports]);
+    assert!(hid.sent().is_empty());
+    let Some(ScanEvent::Finished(report)) = events.last() else {
+        panic!("expected Finished, got {events:?}");
+    };
+    assert_eq!(json(report)["probes"][0]["protocol"], "settingsReports");
+    assert!(report.summary().contains("none was tried"));
 }
 
 #[test]
@@ -1170,7 +1053,6 @@ fn run_scan_reports_the_rate_that_was_read() {
     let Some(ScanEvent::Finished(report)) = events.last() else {
         panic!("expected Finished, got {events:?}");
     };
-    assert_eq!(report.verdict(), Verdict::ReadyToAdd);
     assert!(report.summary().contains("500 Hz"));
     let reply = &json(report)["probes"][0]["replies"][0];
     assert!(reply.as_str().unwrap().contains(&["XX"; 10].join(" ")));

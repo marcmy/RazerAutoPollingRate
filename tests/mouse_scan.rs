@@ -471,15 +471,7 @@ fn allowlist_accepts_each_documented_request_and_nothing_adjacent() {
     }
     let razer = vec![(0x1532, 0x00C1), (0x1532, 0xFFFF)];
     let pulsar = vec![(0x3710, 0x5406), (0x3710, 0x9999)];
-    let mut sinowealth: Vec<(u16, u16)> = [0x0027, 0x0029, 0x0033, 0x0036, 0x0051, 0x1007]
-        .map(|pid| (0x258A, pid))
-        .to_vec();
-    sinowealth.push((0x3794, 0xA000));
-    let roccat: Vec<(u16, u16)> = [0x2E22, 0x2DC2, 0x2DBE, 0x2DCB, 0x2E24]
-        .map(|pid| (0x1E7D, pid))
-        .to_vec();
-
-    let mut rows = vec![
+    let rows = [
         Row {
             ids: razer.clone(),
             near_miss: (0x1533, 0x00C1),
@@ -508,42 +500,7 @@ fn allowlist_accepts_each_documented_request_and_nothing_adjacent() {
             request: build_memory_read_packet(0x0000, 2).unwrap().to_vec(),
             command_len: 17,
         },
-        Row {
-            ids: vec![(0x0B05, 0x1958), (0x0B05, 0x1816)],
-            near_miss: (0x0B05, 0x1ACE),
-            kind: Output,
-            request: padded(&[0x00, 0x12, 0x04], 65),
-            command_len: 3,
-        },
-        Row {
-            ids: vec![(0x0B05, 0x1ACE), (0x0B05, 0x1AD7)],
-            near_miss: (0x0B05, 0x1ACF),
-            kind: Output,
-            request: padded(&[0x03, 0x12, 0x04], 64),
-            command_len: 3,
-        },
-        Row {
-            ids: sinowealth.clone(),
-            near_miss: (0x258A, 0x0012),
-            kind: Feature,
-            request: vec![0x05, 0x11, 0, 0, 0, 0],
-            command_len: 6,
-        },
-        Row {
-            ids: sinowealth,
-            near_miss: (0x3794, 0x0036),
-            kind: Feature,
-            request: vec![0x05, 0x11, 0, 0, 0, 0],
-            command_len: 6,
-        },
     ];
-    rows.extend((0..=4).map(|profile| Row {
-        ids: roccat.clone(),
-        near_miss: (0x1E7D, 0x2E23),
-        kind: Feature,
-        request: vec![0x04, profile, 0x80],
-        command_len: 3,
-    }));
 
     for row in rows {
         let (kind, request) = (row.kind, &row.request);
@@ -561,7 +518,6 @@ fn allowlist_accepts_each_documented_request_and_nothing_adjacent() {
             let other_kind = if kind == Feature { Output } else { Feature };
             assert_refused(vid, pid, other_kind, request);
             for i in 0..request.len() {
-                // Roccat's profile byte has five allowed values; 0x40 leaves all of them.
                 let mut changed = request.clone();
                 changed[i] ^= 0x40;
                 assert_refused(vid, pid, kind, &changed);
@@ -569,7 +525,6 @@ fn allowlist_accepts_each_documented_request_and_nothing_adjacent() {
         }
         assert_refused(row.near_miss.0, row.near_miss.1, kind, request);
     }
-    assert_refused(0x1E7D, 0x2E22, Feature, &[0x04, 0x05, 0x80]);
 }
 
 #[test]
@@ -592,22 +547,13 @@ fn valid_checksums_do_not_make_other_commands_allowed() {
 }
 
 #[test]
-fn firmware_update_command_is_never_allowed() {
-    for pid in [0x0027, 0x0029, 0x0033, 0x0036, 0x0051, 0x1007] {
-        for kind in [Kind::Feature, Kind::Output] {
-            assert_refused(0x258A, pid, kind, &[0x05, 0x75, 0, 0, 0, 0]);
-        }
-    }
-}
-
-#[test]
 fn unknown_vendor_can_send_nothing() {
     for request in [
         razer_request(0x00, 0xC0, 0x01, 0x00),
         build_command_packet(0x0E).to_vec(),
         padded(&[0x00, 0x12, 0x04], 65),
-        vec![0x05, 0x11, 0, 0, 0, 0],
-        vec![0x04, 0x00, 0x80],
+        // Starts a firmware update on some chips.
+        vec![0x05, 0x75, 0, 0, 0, 0],
     ] {
         assert_refused(0x1038, 0x1234, Kind::Feature, &request);
         assert_refused(0x1038, 0x1234, Kind::Output, &request);
@@ -710,8 +656,8 @@ fn requests_the_collection_cannot_carry_are_refused() {
 
 #[test]
 fn undeclared_feature_report_is_not_read() {
-    let mut t = wire_target(0x1E7D, 0x2E22);
-    t.collections.push(vendor_collection(0x1E7D, 0x2E22, 2));
+    let mut t = wire_target(0x1038, 0x1234);
+    t.collections.push(vendor_collection(0x1038, 0x1234, 2));
     t.collections[2].read_error = Some(5);
     let hid = fake(&t);
     hid.on_feature(&[], &[0x05, 0x06, 0x03]);
@@ -801,8 +747,8 @@ fn one_unusable_listener_does_not_stop_the_others() {
 #[test]
 fn unfamiliar_mice_use_write_file() {
     for (vid, pid, request) in [
-        (0x0B05, 0x1958, padded(&[0x00, 0x12, 0x04], 65)),
         (0x3710, 0x9999, build_command_packet(0x0E).to_vec()),
+        (0x3710, 0x1234, build_command_packet(0x0E).to_vec()),
     ] {
         let t = wire_target(vid, pid);
         let hid = fake(&t);
@@ -896,12 +842,12 @@ fn cancel_stops_before_the_next_send() {
     assert_eq!(hid.sent().len(), 1);
     assert_eq!(hid.opened().len(), opened);
 
-    let t = wire_target(0x258A, 0x0036);
+    let t = wire_target(0x1532, 0x00C1);
     let hid = fake(&t);
     let mut io = GuardedIo::new(&hid, &t, cancel);
     let col = &t.collections[1];
     assert_eq!(
-        io.feature_set(col, &[0x05, 0x11, 0, 0, 0, 0]),
+        io.feature_set(col, &razer_request(0x00, 0xC0, 0x01, 0x00)),
         Err(ScanIoError::Cancelled)
     );
     assert_eq!(io.feature_get(col, 0x04, 100), Err(ScanIoError::Cancelled));
@@ -961,20 +907,20 @@ fn unplugged_mouse_is_reported_as_unplugged() {
             );
         }
 
-        let t = wire_target(0x258A, 0x0036);
+        let t = wire_target(0x1532, 0x00C1);
         let hid = fake(&t);
         hid.fail_with(code);
         let mut io = guarded(&hid, &t);
         let col = &t.collections[1];
         assert_eq!(
-            io.feature_set(col, &[0x05, 0x11, 0, 0, 0, 0]),
+            io.feature_set(col, &razer_request(0x00, 0xC0, 0x01, 0x00)),
             Err(ScanIoError::Unplugged)
         );
         assert_eq!(io.feature_get(col, 0x04, 100), Err(ScanIoError::Unplugged));
     }
 
     // Any other code is an ordinary failure.
-    let t = wire_target(0x258A, 0x0036);
+    let t = wire_target(0x1532, 0x00C1);
     let hid = fake(&t);
     hid.fail_with(5);
     assert!(matches!(

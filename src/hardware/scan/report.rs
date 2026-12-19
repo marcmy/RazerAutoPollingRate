@@ -1,11 +1,9 @@
-//! The verdict, and the report that ends up in a public GitHub issue.
+//! The report that ends up in a public GitHub issue.
 //!
 //! `ScanReport` is built once, from cleaned copies. It never holds a device path or the serial
 //! number, so nothing made from it, `Debug` output included, can show them.
 
 use serde::Serialize;
-
-use crate::hardware::devices::{razer_device_spec, RAZER_VENDOR_ID};
 
 use super::clean::{current_private_names, spaced_hex, Cleaner};
 use super::{
@@ -26,23 +24,6 @@ const MAX_VERSION_CHARS: usize = 40;
 const MAX_NOTE_CHARS: usize = 500;
 /// Report IDs and Logitech features listed per entry.
 const MAX_LISTED: usize = 256;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Verdict {
-    ReadyToAdd,
-    PromisingClues,
-    IdentifiedOnly,
-}
-
-impl Verdict {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ReadyToAdd => "Ready to add",
-            Self::PromisingClues => "Promising clues",
-            Self::IdentifiedOnly => "Identified only",
-        }
-    }
-}
 
 /// Every text from outside the app has been through `Cleaner::text`, and every reply through
 /// `SerialForms::redact`.
@@ -145,10 +126,8 @@ struct LogitechDevice {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct JsonReport<'a> {
-    verdict: &'static str,
     #[serde(flatten)]
     report: &'a ScanReport,
-    suggested_razer_entry: Option<String>,
     replies_trimmed: bool,
     probes_omitted: usize,
     collections_omitted: usize,
@@ -222,15 +201,6 @@ impl ScanReport {
         }
     }
 
-    pub fn verdict(&self) -> Verdict {
-        match self.rates().len() {
-            0 if self.probes.iter().any(Probe::is_clue) => Verdict::PromisingClues,
-            0 => Verdict::IdentifiedOnly,
-            1 => Verdict::ReadyToAdd,
-            _ => Verdict::PromisingClues,
-        }
-    }
-
     /// The different rates that were read, in the order they were read.
     fn rates(&self) -> Vec<u32> {
         let mut rates = Vec::new();
@@ -253,15 +223,11 @@ impl ScanReport {
             None => "Unnamed mouse".to_string(),
         };
         let mut sentences = vec![
-            format!(
-                "{}: {name} ({:04X}:{:04X}).",
-                self.verdict().as_str(),
-                self.vendor_id,
-                self.product_id
-            ),
+            format!("{name} ({:04X}:{:04X}).", self.vendor_id, self.product_id),
             self.finding(),
         ];
         sentences.extend(self.answering_protocols());
+        sentences.push(self.settings_read());
         let mut rate_probes = self.probes.iter().filter(|p| p.gave_rate()).peekable();
         if rate_probes.peek().is_some() {
             sentences.push(if rate_probes.all(|p| p.app_has_code) {
@@ -280,7 +246,26 @@ impl ScanReport {
         summary.chars().take(MAX_SUMMARY_CHARS).collect()
     }
 
-    /// What the mouse's answers came to, in one sentence.
+    /// The probes that sent a command the app knows, rather than only reading settings reports.
+    fn known_commands(&self) -> impl Iterator<Item = &Probe> {
+        let is_known = |p: &&Probe| p.protocol != Protocol::SettingsReports;
+        self.probes.iter().filter(is_known)
+    }
+
+    fn settings_read(&self) -> String {
+        let of_settings = |p: &&Probe| p.protocol == Protocol::SettingsReports;
+        let mut settings = self.probes.iter().filter(of_settings).peekable();
+        if settings.peek().is_none() {
+            return "It declares no settings reports to read.".to_string();
+        }
+        match settings.map(|p| p.replies.len()).sum() {
+            0 => "Its settings reports could not be read.".to_string(),
+            1 => "One settings report was read.".to_string(),
+            count => format!("{count} settings reports were read."),
+        }
+    }
+
+    /// What the answers to known commands came to, in one sentence.
     fn finding(&self) -> String {
         let rates = self.rates();
         if let [hz] = rates[..] {
@@ -293,14 +278,14 @@ impl ScanReport {
                 rates.join(", ")
             );
         }
-        let any = |wanted: fn(&Probe) -> bool| self.probes.iter().any(wanted);
+        let any = |wanted: fn(&Probe) -> bool| self.known_commands().any(wanted);
         let finding = if any(|p| matches!(p.outcome, Outcome::Answered { .. })) {
             "It answered a known command, but did not give a usable polling rate."
         } else if any(|p| p.outcome == Outcome::NotSupported) {
             "It answered that it does not support a command we tried, so no polling rate was read."
         } else if any(Probe::is_clue) {
             "Data came back that the app could not make sense of, so no polling rate was read."
-        } else if self.probes.is_empty() {
+        } else if self.known_commands().next().is_none() {
             "The app knows no read command that fits this mouse, so none was tried."
         } else if any(|p| p.outcome == Outcome::Unexpected) {
             "Known commands were tried, but only empty data came back."
@@ -316,7 +301,7 @@ impl ScanReport {
     fn answering_protocols(&self) -> Option<String> {
         let found_rate = self.probes.iter().any(Probe::gave_rate);
         let mut names: Vec<String> = Vec::new();
-        for probe in &self.probes {
+        for probe in self.known_commands() {
             let answered = if found_rate {
                 probe.gave_rate()
             } else {
@@ -349,9 +334,7 @@ impl ScanReport {
     /// the longest list. Whole entries are left out only if it is too long without any replies.
     pub fn to_json(&self) -> String {
         let mut json = JsonReport {
-            verdict: self.verdict().as_str(),
             report: self,
-            suggested_razer_entry: self.suggested_razer_entry(),
             replies_trimmed: false,
             probes_omitted: 0,
             collections_omitted: 0,
@@ -411,35 +394,6 @@ impl ScanReport {
     /// break, so nothing can end the block early.
     pub fn to_markdown(&self) -> String {
         format!("{}\n\n```json\n{}\n```\n", self.summary(), self.to_json())
-    }
-
-    /// Source text for `RAZER_DONGLES` in `devices.rs`, when the command the app already uses
-    /// read the rate of a product it doesn't list.
-    pub fn suggested_razer_entry(&self) -> Option<String> {
-        if self.vendor_id != RAZER_VENDOR_ID
-            || razer_device_spec(self.product_id).is_some()
-            || self.verdict() != Verdict::ReadyToAdd
-        {
-            return None;
-        }
-        let (hz, interface) = self.probes.iter().find_map(|p| match p.outcome {
-            Outcome::Rate { hz } if p.protocol == Protocol::RazerHyperPolling => {
-                Some((hz, p.interface?))
-            }
-            _ => None,
-        })?;
-        let name = self.display_name().unwrap_or("Unnamed Razer mouse");
-        let is_8k = hz == 8000;
-        let lines = [
-            "RazerDeviceSpec {".to_string(),
-            format!("    product_id: 0x{:04X},", self.product_id),
-            "    model: RazerModel::TODO_NEW_VARIANT, // placeholder: add a variant".to_string(),
-            format!("    name: {name:?},"),
-            format!("    is_8k_compatible: {is_8k}, // unknown: please confirm"),
-            format!("    interface_index: 0x{interface:02X},"),
-            "},".to_string(),
-        ];
-        Some(lines.join("\n"))
     }
 }
 
@@ -565,10 +519,8 @@ fn protocol_name(protocol: Protocol) -> &'static str {
         Protocol::RazerHyperPolling => "Razer HyperPolling",
         Protocol::RazerClassic => "Razer classic",
         Protocol::LogitechHidpp => "Logitech HID++",
-        Protocol::Asus => "ASUS",
         Protocol::PulsarNordic => "Pulsar",
-        Protocol::SinoWealth => "SinoWealth",
-        Protocol::Roccat => "Roccat",
+        Protocol::SettingsReports => "settings reports",
     }
 }
 

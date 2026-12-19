@@ -752,18 +752,8 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let notices = fs::read_to_string(root.join("THIRD_PARTY_NOTICES.md")).unwrap();
         assert_eq!(packaged, notices);
-        for copyright in [
-            "Copyright © 2015-2017 Red Hat, Inc.",
-            "Copyright (c) 2024 geezmolycos",
-        ] {
-            assert!(packaged.contains(copyright), "{copyright}");
-        }
-        // Both licences are there, not just the copyright lines.
-        assert_eq!(
-            packaged
-                .matches("THE SOFTWARE IS PROVIDED \"AS IS\"")
-                .count(),
-            2
-        );
+        assert!(packaged.contains("Copyright (c) 2024 geezmolycos"));
+        // The licence itself is there, not just the copyright line.
+        assert!(packaged.contains("THE SOFTWARE IS PROVIDED \"AS IS\""));
     }
 }

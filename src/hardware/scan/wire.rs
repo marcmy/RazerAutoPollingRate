@@ -93,16 +93,6 @@ fn allowed_commands(vendor_id: u16, product_id: u16, kind: ReportKind) -> Vec<Ve
             commands.extend(build_memory_read_packet(POLLING_RATE_ADDRESS, 2).map(Vec::from));
             commands
         }
-        // ASUS settings.
-        (0x0B05, 0x1ACE | 0x1AD7, Output) => vec![vec![0x03, 0x12, 0x04]],
-        (0x0B05, _, Output) => vec![vec![0x00, 0x12, 0x04]],
-        // SinoWealth settings. On these chips 05 75 starts a firmware update.
-        (0x258A, 0x0027 | 0x0029 | 0x0033 | 0x0036 | 0x0051 | 0x1007, Feature)
-        | (0x3794, 0xA000, Feature) => vec![vec![0x05, 0x11, 0x00, 0x00, 0x00, 0x00]],
-        // Roccat: choose which profile's settings to read.
-        (0x1E7D, 0x2E22 | 0x2DC2 | 0x2DBE | 0x2DCB | 0x2E24, Feature) => {
-            (0..=4).map(|profile| vec![0x04, profile, 0x80]).collect()
-        }
         // Logitech goes through `hidpp_request` only.
         _ => Vec::new(),
     }
