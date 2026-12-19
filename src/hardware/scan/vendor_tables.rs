@@ -25,42 +25,86 @@ fn answered(note: impl Into<String>) -> ProbeOutcome {
     ProbeOutcome::Answered { note: note.into() }
 }
 
-/// Runs `read` on each suitable collection until one gives a rate.
-fn probe_collections(
-    io: &mut GuardedIo<'_>,
-    target: &ScanTarget,
+fn result(
     protocol: Protocol,
-    suitable: impl Fn(&ScanCollection) -> bool,
-    read: impl Fn(
-        &mut GuardedIo<'_>,
-        &ScanCollection,
-        &mut Vec<Vec<u8>>,
-    ) -> Result<ProbeOutcome, ScanIoError>,
+    col: Option<&ScanCollection>,
+    outcome: ProbeOutcome,
+    replies: Vec<Vec<u8>>,
+) -> ProbeResult {
+    ProbeResult {
+        protocol,
+        interface: col.and_then(|c| c.interface),
+        collection: col.and_then(|c| c.collection),
+        outcome,
+        replies,
+        tested_on_hardware: false,
+        app_has_code: false,
+        hidpp: None,
+    }
+}
+
+/// Runs `read` on each candidate until one gives a rate. A result names the collection its
+/// candidate comes with.
+fn probe_each<T>(
+    io: &mut GuardedIo<'_>,
+    protocol: Protocol,
+    candidates: &[(&ScanCollection, T)],
+    read: impl Fn(&mut GuardedIo<'_>, &T, &mut Vec<Vec<u8>>) -> Result<ProbeOutcome, ScanIoError>,
 ) -> Result<Vec<ProbeResult>, ScanIoError> {
     let mut results = Vec::new();
-    for col in &target.collections {
-        // Collections that could not be read are listed elsewhere in the report.
-        if col.read_error.is_some() || !suitable(col) {
-            continue;
-        }
+    for (col, candidate) in candidates {
         let mut replies = Vec::new();
-        let outcome = read(io, col, &mut replies).or_else(ProbeOutcome::from_error)?;
+        let outcome = read(io, candidate, &mut replies).or_else(ProbeOutcome::from_error)?;
         let found = matches!(outcome, ProbeOutcome::Rate { .. });
-        results.push(ProbeResult {
-            protocol,
-            interface: col.interface,
-            collection: col.collection,
-            outcome,
-            replies,
-            tested_on_hardware: false,
-            app_has_code: false,
-            hidpp: None,
-        });
+        results.push(result(protocol, Some(col), outcome, replies));
         if found {
             break;
         }
     }
     Ok(results)
+}
+
+/// For a listed mouse on which no interface has every report the read needs.
+fn reports_missing(protocol: Protocol) -> Vec<ProbeResult> {
+    let error = "The expected reports were not found".to_string();
+    vec![result(
+        protocol,
+        None,
+        ProbeOutcome::Failed { error },
+        Vec::new(),
+    )]
+}
+
+/// The collections of one interface. Windows can split its report IDs over several of them.
+/// Those that could not be read are left out, and listed elsewhere in the report.
+struct Interface<'a>(Vec<&'a ScanCollection>);
+
+impl<'a> Interface<'a> {
+    fn all(target: &'a ScanTarget) -> Vec<Self> {
+        let mut interfaces: Vec<Self> = Vec::new();
+        for col in target.collections.iter().filter(|c| c.read_error.is_none()) {
+            match interfaces
+                .iter_mut()
+                .find(|i| i.0[0].interface == col.interface)
+            {
+                Some(interface) => interface.0.push(col),
+                None => interfaces.push(Self(vec![col])),
+            }
+        }
+        interfaces
+    }
+
+    fn declares(&self, report_id: u8) -> bool {
+        self.0.iter().any(|c| c.feature_ids.contains(&report_id))
+    }
+
+    /// The collection that declares this feature report, if its reports are long enough.
+    fn feature(&self, report_id: u8, min_len: usize) -> Option<&'a ScanCollection> {
+        self.0
+            .iter()
+            .copied()
+            .find(|c| c.feature_ids.contains(&report_id) && usize::from(c.feature_len) >= min_len)
+    }
 }
 
 /// `command` followed by zeros, as long as the collection's reports.
@@ -87,18 +131,46 @@ const ASUS_GET_SETTINGS: [u8; 2] = [0x12, 0x04];
 /// The mouse is asleep or away from its receiver, or it rejected the request.
 const ASUS_ERROR: [u8; 2] = [0xFF, 0xAA];
 
-/// Where a settings reply holds the rate index, counted from the byte after the report ID, and
-/// which of its bits count.
-fn asus_rate_field(product_id: u16) -> Option<(usize, u8)> {
-    match product_id {
+/// How many debounce times the mouse can choose from.
+const ASUS_DEBOUNCE_TIMES: u8 = 8;
+
+/// Where a settings reply holds the rate, counted from the byte after the report ID.
+struct AsusLayout {
+    rate: usize,
+    /// Newer models keep the rate in the low three bits of one byte. On the others it takes two
+    /// bytes, low byte first.
+    masked: bool,
+}
+
+fn asus_layout(product_id: u16) -> Option<AsusLayout> {
+    let (rate, masked) = match product_id {
         // Two DPI presets come first.
-        0x1816 | 0x18CD | 0x1877 | 0x1845 | 0x1846 | 0x18B4 | 0x1847 => Some((8, 0xFF)),
+        0x1816 | 0x18CD | 0x1877 | 0x1845 | 0x1846 | 0x18B4 | 0x1847 => (8, false),
         // Four DPI presets come first.
         0x1958 | 0x18E3 | 0x18E5 | 0x1A18 | 0x1A1A | 0x1A92 | 0x1A66 | 0x1A68 | 0x195E | 0x1960
         | 0x195C | 0x1979 | 0x1977 | 0x1947 | 0x1949 | 0x18E1 | 0x1A9B | 0x1A03 | 0x1C56
-        | 0x1C57 => Some((12, 0xFF)),
-        0x1A88 | 0x1AD7 => Some((12, 0x07)),
-        _ => None,
+        | 0x1C57 => (12, false),
+        0x1A88 | 0x1AD7 => (12, true),
+        _ => return None,
+    };
+    Some(AsusLayout { rate, masked })
+}
+
+impl AsusLayout {
+    /// ASUS's own software can ask for the DPI values instead, and that reply starts the same.
+    /// Debounce and angle snapping follow the rate, so they have to make sense too.
+    fn fits(&self, payload: &[u8]) -> bool {
+        let Some(&[_, rate_high, debounce, _, snapping]) =
+            payload.get(self.rate..).and_then(<[u8]>::first_chunk)
+        else {
+            return false;
+        };
+        (self.masked || rate_high == 0) && debounce < ASUS_DEBOUNCE_TIMES && snapping <= 1
+    }
+
+    fn outcome(&self, payload: &[u8]) -> ProbeOutcome {
+        let mask = if self.masked { 0x07 } else { 0xFF };
+        rate_at(payload.get(self.rate).map(|byte| byte & mask))
     }
 }
 
@@ -114,34 +186,52 @@ pub fn probe_asus(
     };
     let [command, argument] = ASUS_GET_SETTINGS;
     let request = [report_id, command, argument];
-    let suitable = |col: &ScanCollection| {
+    let suitable = |col: &&ScanCollection| {
         let declared = if col.output_ids.is_empty() {
             report_id == 0
         } else {
             col.output_ids.contains(&report_id)
         };
-        col.is_vendor_specific() && declared && usize::from(col.output_len) >= request.len()
+        col.read_error.is_none()
+            && col.is_vendor_specific()
+            && declared
+            && usize::from(col.output_len) >= request.len()
     };
-    let field = asus_rate_field(target.product_id);
-    probe_collections(io, target, Protocol::Asus, suitable, |io, col, replies| {
+    let candidates: Vec<_> = target
+        .collections
+        .iter()
+        .filter(suitable)
+        .map(|col| (col, col))
+        .collect();
+    let layout = asus_layout(target.product_id);
+    probe_each(io, Protocol::Asus, &candidates, |io, col, replies| {
         let request = padded(&request, col.output_len);
-        // Replies to other commands are the brand's own software talking.
-        let payload = |report: &[u8]| {
-            report
-                .strip_prefix(&[report_id])
-                .filter(|p| p.starts_with(&ASUS_GET_SETTINGS) || p.starts_with(&ASUS_ERROR))
-                .map(<[u8]>::to_vec)
-        };
+        let mut mismatched = false;
         let reply = io.output_exchange(col, &request, ASUS_REPLY_TIMEOUT, &mut |report| {
             remember_reply(replies, report);
-            payload(report).is_some()
-        })?;
-        let payload = payload(&reply).unwrap_or_default();
-        if payload.starts_with(&ASUS_ERROR) {
-            return Ok(ProbeOutcome::NoReply);
-        }
-        Ok(match field {
-            Some((offset, mask)) => rate_at(payload.get(offset).map(|byte| byte & mask)),
+            let Some(payload) = report.strip_prefix(&[report_id]) else {
+                return false;
+            };
+            if payload.starts_with(&ASUS_ERROR) {
+                return true;
+            }
+            // Replies to other commands are the brand's own software talking.
+            if !payload.starts_with(&ASUS_GET_SETTINGS) {
+                return false;
+            }
+            let fits = layout.as_ref().is_none_or(|l| l.fits(payload));
+            mismatched |= !fits;
+            fits
+        });
+        let reply = match reply {
+            Err(ScanIoError::NoReply) if mismatched => return Ok(ProbeOutcome::Unexpected),
+            other => other?,
+        };
+        let payload = &reply[1..];
+        Ok(match &layout {
+            _ if payload.starts_with(&ASUS_ERROR) && mismatched => ProbeOutcome::Unexpected,
+            _ if payload.starts_with(&ASUS_ERROR) => ProbeOutcome::NoReply,
+            Some(layout) => layout.outcome(payload),
             None => answered("The mouse sent its settings, but their layout is not known"),
         })
     })
@@ -154,12 +244,13 @@ const SINOWEALTH_MAX_SENDS: usize = 3;
 const SINOWEALTH_MIN_CONFIG: usize = 123;
 const SINOWEALTH_MAX_CONFIG: usize = 167;
 
-/// How many profiles a listed product can have. Other products use these chips for other things,
-/// so they are not asked.
+/// How many profiles a listed product can have. One of the mice sold as 1007 has a second mode,
+/// which libratbag leaves out because it is empty on a new mouse. Other products use these chips
+/// for other things, so they are not asked.
 fn sinowealth_profiles(vendor_id: u16, product_id: u16) -> Option<u8> {
     match (vendor_id, product_id) {
-        (0x258A, 0x0051) => Some(2),
-        (0x258A, 0x0027 | 0x0029 | 0x0033 | 0x0036 | 0x1007) | (0x3794, 0xA000) => Some(1),
+        (0x258A, 0x0051 | 0x1007) => Some(2),
+        (0x258A, 0x0027 | 0x0029 | 0x0033 | 0x0036) | (0x3794, 0xA000) => Some(1),
         _ => None,
     }
 }
@@ -179,31 +270,29 @@ pub fn probe_sinowealth(
     let Some(profiles) = sinowealth_profiles(target.vendor_id, target.product_id) else {
         return Ok(Vec::new());
     };
-    let config_report = |col: &ScanCollection| {
-        [0x04, 0x06]
-            .into_iter()
-            .find(|id| col.feature_ids.contains(id))
-    };
-    let suitable = |col: &ScanCollection| {
-        usize::from(col.feature_len) >= SINOWEALTH_MIN_CONFIG
-            && col.feature_ids.contains(&SINOWEALTH_COMMAND_REPORT)
-            && config_report(col).is_some()
-    };
-    probe_collections(
+    let command = [SINOWEALTH_COMMAND_REPORT, SINOWEALTH_GET_CONFIG, 0, 0, 0, 0];
+    let candidates: Vec<_> = Interface::all(target)
+        .iter()
+        .filter_map(|interface| {
+            let command_col = interface.feature(SINOWEALTH_COMMAND_REPORT, command.len())?;
+            let report_id = if interface.declares(0x04) { 0x04 } else { 0x06 };
+            let config_col = interface.feature(report_id, SINOWEALTH_MIN_CONFIG)?;
+            Some((config_col, (command_col, config_col, report_id)))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(reports_missing(Protocol::SinoWealth));
+    }
+    probe_each(
         io,
-        target,
         Protocol::SinoWealth,
-        suitable,
-        |io, col, replies| {
-            let Some(report_id) = config_report(col) else {
-                return Ok(ProbeOutcome::NotSupported);
-            };
-            let command = [SINOWEALTH_COMMAND_REPORT, SINOWEALTH_GET_CONFIG, 0, 0, 0, 0];
-            let request = padded(&command, col.feature_len);
+        &candidates,
+        |io, &(command_col, config_col, report_id), replies| {
+            let request = padded(&command, command_col.feature_len);
             for _ in 0..SINOWEALTH_MAX_SENDS {
-                io.feature_set(col, &request)?;
+                io.feature_set(command_col, &request)?;
                 sleep(SHORT_WAIT);
-                let reply = read_feature(io, col, report_id, replies)?;
+                let reply = read_feature(io, config_col, report_id, replies)?;
                 if !is_sinowealth_config(&reply, report_id) {
                     continue;
                 }
@@ -228,16 +317,32 @@ const ROCCAT_PROFILE_REPORT: u8 = 0x05;
 const ROCCAT_SETTINGS_REPORT: u8 = 0x06;
 const ROCCAT_SELECT_SETTINGS: u8 = 0x80;
 const ROCCAT_LAST_PROFILE: u8 = 4;
+/// The commands and the checks use three bytes.
+const ROCCAT_MIN_LEN: usize = 3;
 const ROCCAT_READY_TRIES: usize = 10;
 const ROCCAT_BUSY_WAIT: Duration = Duration::from_millis(100);
 
-/// Where a settings report holds the rate index, counted from the report ID.
-fn roccat_rate_offset(product_id: u16) -> Option<usize> {
-    match product_id {
-        0x2E22 | 0x2DC2 | 0x2DBE | 0x2DCB => Some(19),
-        0x2E24 => Some(18),
-        _ => None,
-    }
+struct RoccatLayout {
+    /// The second byte of a settings report.
+    marker: u8,
+    /// Where a settings report holds the rate index, counted from the report ID.
+    rate: usize,
+}
+
+fn roccat_layout(product_id: u16) -> Option<RoccatLayout> {
+    let (marker, rate) = match product_id {
+        0x2E22 | 0x2DC2 | 0x2DBE | 0x2DCB => (0x2B, 19),
+        0x2E24 => (0x29, 18),
+        _ => return None,
+    };
+    Some(RoccatLayout { marker, rate })
+}
+
+/// The collections that hold the three reports the read uses.
+struct RoccatReports<'a> {
+    select: &'a ScanCollection,
+    profile: &'a ScanCollection,
+    settings: &'a ScanCollection,
 }
 
 /// Reads the settings of the profile in use. The mouse has to be told which profile to show, and
@@ -246,42 +351,46 @@ pub fn probe_roccat(
     io: &mut GuardedIo<'_>,
     target: &ScanTarget,
 ) -> Result<Vec<ProbeResult>, ScanIoError> {
-    let Some(rate_offset) = roccat_rate_offset(target.product_id) else {
+    let Some(layout) = roccat_layout(target.product_id) else {
         return Ok(Vec::new());
     };
-    let suitable = |col: &ScanCollection| {
-        let needed = [
-            ROCCAT_SELECT_REPORT,
-            ROCCAT_PROFILE_REPORT,
-            ROCCAT_SETTINGS_REPORT,
-        ];
-        col.feature_len >= 3 && needed.iter().all(|id| col.feature_ids.contains(id))
-    };
-    probe_collections(
-        io,
-        target,
-        Protocol::Roccat,
-        suitable,
-        |io, col, replies| {
-            let active = read_feature(io, col, ROCCAT_PROFILE_REPORT, replies)?;
-            let profile = match active[..] {
-                [ROCCAT_PROFILE_REPORT, _, profile @ 0..=ROCCAT_LAST_PROFILE, ..] => profile,
-                _ => return Ok(ProbeOutcome::Unexpected),
+    let candidates: Vec<_> = Interface::all(target)
+        .iter()
+        .filter_map(|interface| {
+            let reports = RoccatReports {
+                select: interface.feature(ROCCAT_SELECT_REPORT, ROCCAT_MIN_LEN)?,
+                profile: interface.feature(ROCCAT_PROFILE_REPORT, ROCCAT_MIN_LEN)?,
+                settings: interface.feature(ROCCAT_SETTINGS_REPORT, ROCCAT_MIN_LEN)?,
             };
-            let command = [ROCCAT_SELECT_REPORT, profile, ROCCAT_SELECT_SETTINGS];
-            io.feature_set(col, &padded(&command, col.feature_len))?;
-            if let Some(problem) = roccat_wait_ready(io, col, replies)? {
-                return Ok(problem);
+            Some((reports.settings, reports))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(reports_missing(Protocol::Roccat));
+    }
+    probe_each(io, Protocol::Roccat, &candidates, |io, reports, replies| {
+        // Windows reports success and fills in the report ID even when the mouse sent nothing, so
+        // an empty reply must not pass for profile 0 or rate index 0.
+        let active = read_feature(io, reports.profile, ROCCAT_PROFILE_REPORT, replies)?;
+        let profile = match active[..] {
+            [ROCCAT_PROFILE_REPORT, ref rest @ ..] if rest.iter().all(|&b| b == 0) => {
+                return Ok(ProbeOutcome::Unexpected)
             }
-            let settings = read_feature(io, col, ROCCAT_SETTINGS_REPORT, replies)?;
-            Ok(match settings[..] {
-                [ROCCAT_SETTINGS_REPORT, _, shown, ..] if shown == profile => {
-                    rate_at(settings.get(rate_offset).copied())
-                }
-                _ => ProbeOutcome::Unexpected,
-            })
-        },
-    )
+            [ROCCAT_PROFILE_REPORT, _, profile @ 0..=ROCCAT_LAST_PROFILE, ..] => profile,
+            _ => return Ok(ProbeOutcome::Unexpected),
+        };
+        let command = [ROCCAT_SELECT_REPORT, profile, ROCCAT_SELECT_SETTINGS];
+        let request = padded(&command, reports.select.feature_len);
+        io.feature_set(reports.select, &request)?;
+        if let Some(problem) = roccat_wait_ready(io, reports.select, replies)? {
+            return Ok(problem);
+        }
+        let settings = read_feature(io, reports.settings, ROCCAT_SETTINGS_REPORT, replies)?;
+        if !settings.starts_with(&[ROCCAT_SETTINGS_REPORT, layout.marker, profile]) {
+            return Ok(ProbeOutcome::Unexpected);
+        }
+        Ok(rate_at(settings.get(layout.rate).copied()))
+    })
 }
 
 /// `None` once the mouse is ready, otherwise what went wrong. Takes about a second at most. Each

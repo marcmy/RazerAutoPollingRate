@@ -36,6 +36,36 @@ fn add_third(t: &mut ScanTarget) {
     t.collections.push(third);
 }
 
+/// Replaces the vendor-specific collection with one per entry of `feature_ids`, all on the same
+/// interface, as Windows shows report IDs that belong to different top-level collections.
+fn split(t: &mut ScanTarget, feature_ids: &[&[u8]]) {
+    let whole = t.collections.remove(1);
+    for (i, ids) in feature_ids.iter().enumerate() {
+        let mut part = whole.clone();
+        part.path = format!("{}&Col{i:02}", whole.path);
+        part.collection = Some(i as u8);
+        part.feature_ids = ids.to_vec();
+        t.collections.push(part);
+    }
+}
+
+/// A listed product without the expected reports gives this, and nothing was opened.
+fn assert_reports_missing(
+    results: Result<Vec<ProbeResult>, ScanIoError>,
+    protocol: Protocol,
+    hid: &ScriptedHid,
+) {
+    let results = results.unwrap();
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(results[0].protocol, protocol);
+    assert_eq!((results[0].interface, results[0].collection), (None, None));
+    match &results[0].outcome {
+        ProbeOutcome::Failed { error } => assert!(error.contains("not found"), "{error}"),
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    assert!(hid.sent().is_empty() && hid.opened().is_empty());
+}
+
 /// The only result, after checking what is the same for every one of these brands.
 fn only(results: Vec<ProbeResult>, protocol: Protocol) -> ProbeResult {
     assert_eq!(results.len(), 1, "{results:?}");
@@ -192,6 +222,66 @@ fn asus_short_replies_and_bad_indexes_are_unexpected() {
 }
 
 #[test]
+fn asus_separate_xy_dpi_reply_is_never_a_rate() {
+    // ASUS's own software asked for separate X and Y DPI. The third X value sits where the rate
+    // would be, and 19 & 7 is a valid index.
+    #[rustfmt::skip]
+    let xy: [u8; 64] = [
+        0x03, // report ID
+        0x12, 0x04, 0x02, 0x00,
+        0x13, 0x00, 0x13, 0x00, 0x13, 0x00, 0x13, 0x00, 0x13, 0x00, 0x13, 0x00, 0x13, 0x00, 0x13, 0x00,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let (result, sent) = asus(&omni_target(0x1AD7), &[&xy]);
+    assert_eq!(result.outcome, ProbeOutcome::Unexpected);
+    assert_eq!(result.replies, [xy.to_vec()]);
+    assert_eq!(sent.len(), 3);
+
+    // "Asleep" does not hide that the mouse sent something we could not use.
+    let asleep = padded(&[0x03, 0xFF, 0xAA], 64);
+    let (result, _) = asus(&omni_target(0x1AD7), &[&xy, &asleep]);
+    assert_eq!(result.outcome, ProbeOutcome::Unexpected);
+
+    // Listening goes on, so the answer to our own request still counts.
+    let mut ours = KERIS_REPLY[..64].to_vec();
+    ours[0] = 0x03;
+    let (result, sent) = asus(&omni_target(0x1AD7), &[&xy, &ours]);
+    assert_eq!(result.outcome, rate(1000));
+    assert_eq!(result.replies, [xy.to_vec(), ours]);
+    assert_eq!(sent.len(), 1);
+}
+
+#[test]
+fn asus_rate_counts_only_next_to_valid_settings() {
+    let changed = |reply: &[u8; 65], index: usize, value: u8| {
+        let mut reply = *reply;
+        reply[index] = value;
+        reply
+    };
+    // The rate's high byte, debounce index and angle snapping follow the rate at 1, 2 and 4.
+    for (pid, reply, rate_at) in [(0x1845, GLADIUS_REPLY, 9), (0x195C, KERIS_REPLY, 13)] {
+        // A good reply behind the bad one, with another rate, shows which of them counted.
+        let good = changed(&reply, rate_at, 0);
+        for (index, value) in [(rate_at + 1, 1), (rate_at + 2, 8), (rate_at + 4, 2)] {
+            let bad = changed(&reply, index, value);
+            let (result, _) = asus(&asus_target(pid), &[&bad, &good]);
+            assert_eq!(result.outcome, rate(125), "{pid:04X} {index}");
+        }
+        for (index, value) in [(rate_at + 2, 7), (rate_at + 4, 1)] {
+            let (result, _) = asus(&asus_target(pid), &[&changed(&reply, index, value)]);
+            assert!(
+                matches!(result.outcome, ProbeOutcome::Rate { .. }),
+                "{pid:04X} {index}"
+            );
+        }
+    }
+    // Newer models store the rate in a single byte.
+    let (result, _) = asus(&asus_target(0x1A88), &[&changed(&KERIS_REPLY, 14, 1)]);
+    assert_eq!(result.outcome, rate(1000));
+}
+
+#[test]
 fn asus_uses_only_suitable_collections_and_stops_at_the_first_rate() {
     let mut t = asus_target(0x195C);
     add_third(&mut t);
@@ -264,7 +354,6 @@ fn sinowealth_reads_rate_and_unlisted_product_sends_nothing() {
         (0x258A, 0x0029),
         (0x258A, 0x0033),
         (0x258A, 0x0036),
-        (0x258A, 0x1007),
         (0x3794, 0xA000),
     ] {
         let t = sino_target(vid, pid);
@@ -286,22 +375,24 @@ fn sinowealth_reads_rate_and_unlisted_product_sends_nothing() {
 }
 
 #[test]
-fn sinowealth_mouse_with_two_profiles_gives_a_clue_not_a_rate() {
-    let t = sino_target(0x258A, 0x0051);
-    let hid = fake(&t);
-    hid.on_feature_read(0x04, vec![SINO_REPLY.to_vec()]);
-    let result = sino(&t, &hid);
-    let note = note(&result.outcome);
-    assert!(
-        note.contains("500 Hz") && note.contains("two profiles"),
-        "{note}"
-    );
+fn sinowealth_mice_with_two_profiles_give_a_clue_not_a_rate() {
+    for pid in [0x0051, 0x1007] {
+        let t = sino_target(0x258A, pid);
+        let hid = fake(&t);
+        hid.on_feature_read(0x04, vec![SINO_REPLY.to_vec()]);
+        let result = sino(&t, &hid);
+        let note = note(&result.outcome);
+        assert!(
+            note.contains("500 Hz") && note.contains("two profiles"),
+            "{note}"
+        );
 
-    let mut bad = SINO_REPLY;
-    bad[10] = 0x05;
-    let hid = fake(&t);
-    hid.on_feature_read(0x04, vec![bad.to_vec()]);
-    assert_eq!(sino(&t, &hid).outcome, ProbeOutcome::Unexpected);
+        let mut bad = SINO_REPLY;
+        bad[10] = 0x05;
+        let hid = fake(&t);
+        hid.on_feature_read(0x04, vec![bad.to_vec()]);
+        assert_eq!(sino(&t, &hid).outcome, ProbeOutcome::Unexpected);
+    }
 }
 
 #[test]
@@ -395,6 +486,7 @@ fn sinowealth_uses_only_suitable_collections_and_stops_at_the_first_rate() {
     hid.on_feature_read(0x04, vec![SINO_REPLY.to_vec()]);
     assert_eq!(sino(&t, &hid).outcome, rate(500));
 
+    // Nothing usable is left for one of the reports.
     let unsuitable: [fn(&mut ScanCollection); 4] = [
         |c| c.feature_len = 122,
         |c| c.read_error = Some(5),
@@ -406,9 +498,38 @@ fn sinowealth_uses_only_suitable_collections_and_stops_at_the_first_rate() {
         spoil(&mut t.collections[1]);
         let hid = fake(&t);
         let results = probe_sinowealth(&mut guarded(&hid, &t), &t);
-        assert_eq!(results, Ok(Vec::new()));
-        assert!(hid.sent().is_empty());
+        assert_reports_missing(results, Protocol::SinoWealth, &hid);
     }
+}
+
+#[test]
+fn sinowealth_reports_may_be_split_over_one_interface() {
+    let mut t = sino_target(0x258A, 0x0036);
+    split(&mut t, &[&[0x04], &[0x05]]);
+    // Each report has its own length limit.
+    t.collections[2].feature_len = 6;
+    let hid = fake(&t);
+    hid.on_feature_read(0x04, vec![SINO_REPLY.to_vec()]);
+    let results = probe_sinowealth(&mut guarded(&hid, &t), &t).unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].outcome, rate(500));
+    // The result names the collection the rate was read from.
+    assert_eq!(
+        (results[0].interface, results[0].collection),
+        (Some(1), Some(0))
+    );
+    assert_eq!(hid.sent(), [[0x05, 0x11, 0, 0, 0, 0]]);
+    assert_eq!(hid.feature_read_lengths(), [520]);
+    let [_, config, command] = &t.collections[..] else {
+        panic!("three collections")
+    };
+    assert_eq!(hid.opened(), [command.path.clone(), config.path.clone()]);
+
+    // Spread over two interfaces, they do not belong together.
+    t.collections[2].interface = Some(2);
+    let hid = fake(&t);
+    let results = probe_sinowealth(&mut guarded(&hid, &t), &t);
+    assert_reports_missing(results, Protocol::SinoWealth, &hid);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -498,6 +619,32 @@ fn roccat_profile_out_of_range_sends_nothing() {
 }
 
 #[test]
+fn roccat_empty_replies_are_never_a_rate() {
+    // Windows reports success and the report ID even when the mouse sent nothing.
+    for pid in [0x2E22, 0x2DC2, 0x2E24] {
+        let t = roccat_target(pid);
+        let hid = fake(&t);
+        hid.on_feature_read(0x05, vec![vec![0x05]]);
+        assert_eq!(roccat(&t, &hid).outcome, ProbeOutcome::Unexpected);
+        assert!(hid.sent().is_empty());
+        assert_eq!(hid.feature_read_ids(), [0x05]);
+
+        let hid = fake(&t);
+        script_roccat(&hid, 0, &[READY], &[0x06]);
+        assert_eq!(roccat(&t, &hid).outcome, ProbeOutcome::Unexpected);
+    }
+
+    // Profile 0 itself is fine, and byte 1 of the profile report may be anything.
+    let mut settings = KONE_XTD_REPLY;
+    settings[2] = 0;
+    let t = roccat_target(0x2E22);
+    let hid = fake(&t);
+    hid.on_feature_read(0x05, vec![vec![0x05, 0x07, 0x00]]);
+    script_roccat(&hid, 0, &[READY], &settings);
+    assert_eq!(roccat(&t, &hid).outcome, rate(500));
+}
+
+#[test]
 fn roccat_waits_until_the_mouse_is_ready() {
     let t = roccat_target(0x2E22);
     let hid = fake(&t);
@@ -533,8 +680,13 @@ fn roccat_bad_settings_are_unexpected() {
         reply[index] = value;
         reply
     };
-    // Another report, another profile, a rate index outside the table.
-    for settings in [changed(0, 0x07), changed(2, 0x02), changed(19, 0x04)] {
+    // Another report, the other models' byte 1, another profile, a rate index outside the table.
+    for settings in [
+        changed(0, 0x07),
+        changed(1, 0x29),
+        changed(2, 0x02),
+        changed(19, 0x04),
+    ] {
         let t = roccat_target(0x2E22);
         let hid = fake(&t);
         script_roccat(&hid, 3, &[READY], &settings);
@@ -542,6 +694,13 @@ fn roccat_bad_settings_are_unexpected() {
         assert_eq!(result.outcome, ProbeOutcome::Unexpected);
         assert_eq!(result.replies.last(), Some(&padded(&settings, 1024)));
     }
+
+    let mut emp = KONE_EMP_REPLY;
+    emp[1] = 0x2B;
+    let t = roccat_target(0x2E24);
+    let hid = fake(&t);
+    script_roccat(&hid, 3, &[READY], &emp);
+    assert_eq!(roccat(&t, &hid).outcome, ProbeOutcome::Unexpected);
 
     // Reports too short to hold the rate.
     let mut t = roccat_target(0x2E22);
@@ -552,7 +711,7 @@ fn roccat_bad_settings_are_unexpected() {
 }
 
 #[test]
-fn roccat_skips_unsuitable_collections() {
+fn roccat_without_the_expected_reports_fails() {
     let unsuitable: [fn(&mut ScanCollection); 3] = [
         |c| c.read_error = Some(5),
         |c| c.feature_ids = vec![0x04, 0x05],
@@ -562,9 +721,40 @@ fn roccat_skips_unsuitable_collections() {
         let mut t = roccat_target(0x2E22);
         spoil(&mut t.collections[1]);
         let hid = fake(&t);
-        assert_eq!(probe_roccat(&mut guarded(&hid, &t), &t), Ok(Vec::new()));
-        assert!(hid.opened().is_empty());
+        let results = probe_roccat(&mut guarded(&hid, &t), &t);
+        assert_reports_missing(results, Protocol::Roccat, &hid);
     }
+}
+
+#[test]
+fn roccat_reports_may_be_split_over_one_interface() {
+    let mut t = roccat_target(0x2E22);
+    split(&mut t, &[&[0x04], &[0x05], &[0x06]]);
+    t.collections[1].feature_len = 3;
+    t.collections[2].feature_len = 3;
+    t.collections[3].feature_len = 43;
+    let hid = fake(&t);
+    script_roccat(&hid, 3, &[READY], &KONE_XTD_REPLY);
+    let results = probe_roccat(&mut guarded(&hid, &t), &t).unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].outcome, rate(500));
+    assert_eq!(
+        (results[0].interface, results[0].collection),
+        (Some(1), Some(2))
+    );
+    assert_eq!(hid.sent(), [[0x04, 0x03, 0x80]]);
+    assert_eq!(hid.feature_read_lengths(), [3, 3, 43]);
+    let [_, select, profile, settings] = &t.collections[..] else {
+        panic!("four collections")
+    };
+    let order = [profile, select, select, settings].map(|c| c.path.clone());
+    assert_eq!(hid.opened(), order);
+
+    // Spread over two interfaces, they do not belong together.
+    t.collections[3].interface = Some(2);
+    let hid = fake(&t);
+    let results = probe_roccat(&mut guarded(&hid, &t), &t);
+    assert_reports_missing(results, Protocol::Roccat, &hid);
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -348,6 +348,7 @@ jobs:
           New-Item -ItemType Directory -Path $scoopAppRoot -Force | Out-Null
           Copy-Item -LiteralPath 'target/release/razerautopollingrate.exe' -Destination (Join-Path $scoopAppRoot 'razerautopollingrate.exe') -Force
           Copy-Item -LiteralPath 'out/staging/version.json' -Destination (Join-Path $scoopAppRoot 'version.json') -Force
+          Copy-Item -LiteralPath 'THIRD_PARTY_NOTICES.md' -Destination (Join-Path $scoopAppRoot 'THIRD_PARTY_NOTICES.md') -Force
 
           if (-not (Test-Path -LiteralPath (Join-Path $scoopAppRoot 'razerautopollingrate.exe') -PathType Leaf)) {
             throw 'Scoop package is missing expected executable'
