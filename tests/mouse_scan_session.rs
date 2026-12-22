@@ -120,7 +120,9 @@ fn issue_link_leaves_out_what_does_not_fit() {
 fn issue_form_declares_the_fields_the_link_uses() {
     let form = include_str!("../.github/ISSUE_TEMPLATE/device-support.yml");
     for id in ["model", "summary", "report"] {
-        assert!(form.contains(&format!("    id: {id}\n")), "{id}");
+        // By line, because a Windows checkout can end lines with CRLF.
+        let line = format!("    id: {id}");
+        assert!(form.lines().any(|l| l == line), "{id}");
     }
     assert!(form.contains(r#"labels: ["device-support"]"#));
 }
