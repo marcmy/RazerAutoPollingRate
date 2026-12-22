@@ -481,7 +481,7 @@ fn report_never_contains_planted_private_values() {
     ];
     let report = report(&request, &probes);
 
-    let mut secrets: Vec<String> = [
+    let mut forbidden: Vec<String> = [
         SERIAL,
         USER,
         COMPUTER,
@@ -495,7 +495,7 @@ fn report_never_contains_planted_private_values() {
     ]
     .map(str::to_string)
     .to_vec();
-    secrets.push(split);
+    forbidden.push(split);
     for bytes in [
         SERIAL.as_bytes().to_vec(),
         SERIAL.to_lowercase().into_bytes(),
@@ -503,8 +503,8 @@ fn report_never_contains_planted_private_values() {
         utf16(&SERIAL.to_lowercase()),
         raw.to_vec(),
     ] {
-        secrets.push(hex(&bytes));
-        secrets.push(hex(&bytes).replace(' ', ""));
+        forbidden.push(hex(&bytes));
+        forbidden.push(hex(&bytes).replace(' ', ""));
     }
     let outputs = [
         report.to_json(),
@@ -518,12 +518,9 @@ fn report_never_contains_planted_private_values() {
             output.to_lowercase(),
             output.to_lowercase().replace(r"\\", r"\"),
         ];
-        for secret in &secrets {
-            let secret = secret.to_lowercase();
-            assert!(
-                !seen.iter().any(|s| s.contains(&secret)),
-                "{secret}: {output}"
-            );
+        for text in &forbidden {
+            let text = text.to_lowercase();
+            assert!(!seen.iter().any(|s| s.contains(&text)), "{text}: {output}");
         }
     }
     assert!(report.to_json().contains("XX XX"));
