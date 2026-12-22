@@ -394,11 +394,11 @@ impl ScanView {
         ui.horizontal_wrapped(|ui| {
             if ui.add(primary(palette, "Open GitHub issue")).clicked() {
                 let link = issue_link(&review.report);
-                ui.ctx().copy_text(review.report.to_json());
                 ui.ctx().open_url(egui::OpenUrl::new_tab(&link.url));
                 review.note = Some(if link.report_included {
                     "Opened in your browser. Check it there, then submit it."
                 } else {
+                    ui.ctx().copy_text(review.report.to_json());
                     "The report is copied. Paste it into the last box on GitHub (Ctrl+V)."
                 });
             }

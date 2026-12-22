@@ -44,7 +44,7 @@ Open **Settings > Diagnostics** and choose **Scan my mouse**. It works with any 
 
 1. Move the mouse you want to scan, type its brand and model, and choose **Scan**. Automatic switching pauses until the scan ends.
 2. Check the report. It lists the mouse's IDs and interfaces, the settings reports it offers and, for Razer, Pulsar and Logitech, the answers to a few known read commands. Serial numbers, device paths and your user and computer names are removed where the app recognizes them.
-3. Choose **Open GitHub issue**. The app copies the report and opens a filled-in form in your browser. Nothing is sent until you submit it there, which needs a GitHub account.
+3. Choose **Open GitHub issue**. The app opens a filled-in form in your browser. If the report is too long for that, it is copied instead and you paste it into the last box. Nothing is sent until you submit it there, which needs a GitHub account.
 
 ## Tray Menu
 

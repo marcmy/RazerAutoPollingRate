@@ -46,40 +46,9 @@ pub struct ScanReport {
     current_app_error: Option<String>,
     /// `JsonReport` adds as much of these two as fits.
     #[serde(skip)]
-    collections: Vec<Collection>,
+    interfaces: Vec<String>,
     #[serde(skip)]
     probes: Vec<Probe>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Collection {
-    interface: Option<u8>,
-    collection: Option<u8>,
-    #[serde(serialize_with = "hex_id")]
-    usage_page: u16,
-    #[serde(serialize_with = "hex_id")]
-    usage: u16,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    layout: Option<Layout>,
-    /// The Win32 code of the failed read, 0 when it had none.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    read_error: Option<u32>,
-    /// Takes the place of `layout` when the read failed. Its zeros can simply mean "not read".
-    #[serde(skip_serializing_if = "Option::is_none")]
-    unverified_layout: Option<Layout>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Layout {
-    input_length: u16,
-    output_length: u16,
-    feature_length: u16,
-    /// Spaced hex, like the replies.
-    input_report_ids: String,
-    output_report_ids: String,
-    feature_report_ids: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -130,9 +99,9 @@ struct JsonReport<'a> {
     report: &'a ScanReport,
     replies_trimmed: bool,
     probes_omitted: usize,
-    collections_omitted: usize,
+    interfaces_omitted: usize,
     probes: Vec<JsonProbe<'a>>,
-    collections: Vec<&'a Collection>,
+    interfaces: Vec<&'a String>,
 }
 
 #[derive(Serialize)]
@@ -196,7 +165,7 @@ impl ScanReport {
             current_app_error: current_app_error
                 .as_ref()
                 .map(|error| cleaner.text(error, MAX_NOTE_CHARS)),
-            collections: collections.iter().map(Collection::new).collect(),
+            interfaces: collections.iter().map(interface_line).collect(),
             probes: probes.iter().map(|p| Probe::new(p, &cleaner)).collect(),
         }
     }
@@ -347,9 +316,9 @@ impl ScanReport {
             report: self,
             replies_trimmed: false,
             probes_omitted: 0,
-            collections_omitted: 0,
+            interfaces_omitted: 0,
             probes: Vec::new(),
-            collections: Vec::new(),
+            interfaces: Vec::new(),
         };
         let mut room = MAX_JSON_LEN.saturating_sub(pretty(&json).len() + JSON_SLACK);
         // Takes the room an entry needs, if there is that much.
@@ -371,8 +340,8 @@ impl ScanReport {
         });
         chosen.sort_unstable();
         let probes: Vec<&Probe> = chosen.iter().map(|&i| &self.probes[i]).collect();
-        let collections = self.collections.iter().filter(|c| take(entry_len(c)));
-        json.collections = collections.collect();
+        let interfaces = self.interfaces.iter().filter(|i| take(entry_len(i)));
+        json.interfaces = interfaces.collect();
 
         let mut kept: Vec<usize> = probes.iter().map(|p| p.replies.len()).collect();
         let replies = probes.iter().flat_map(|p| &p.replies);
@@ -388,7 +357,7 @@ impl ScanReport {
         let recorded: usize = self.probes.iter().map(|p| p.replies.len()).sum();
         json.replies_trimmed = kept.iter().sum::<usize>() < recorded;
         json.probes_omitted = self.probes.len() - probes.len();
-        json.collections_omitted = self.collections.len() - json.collections.len();
+        json.interfaces_omitted = self.interfaces.len() - json.interfaces.len();
         json.probes = probes
             .into_iter()
             .zip(kept)
@@ -407,45 +376,40 @@ impl ScanReport {
     }
 }
 
-impl Collection {
-    fn new(col: &ScanCollection) -> Self {
-        let ScanCollection {
-            path: _,
-            interface,
-            collection,
-            usage_page,
-            usage,
-            input_len,
-            output_len,
-            feature_len,
-            input_ids,
-            output_ids,
-            feature_ids,
-            read_error,
-        } = col;
-        let ids = |ids: &[u8]| spaced_hex(ids.iter().take(MAX_LISTED).map(|&id| Some(id)));
-        let layout = Layout {
-            input_length: *input_len,
-            output_length: *output_len,
-            feature_length: *feature_len,
-            input_report_ids: ids(input_ids),
-            output_report_ids: ids(output_ids),
-            feature_report_ids: ids(feature_ids),
-        };
-        let (layout, unverified_layout) = match read_error {
-            None => (Some(layout), None),
-            Some(_) => (None, Some(layout)),
-        };
-        Self {
-            interface: *interface,
-            collection: *collection,
-            usage_page: *usage_page,
-            usage: *usage,
-            layout,
-            read_error: *read_error,
-            unverified_layout,
-        }
+/// One interface as a line of text, which keeps the report short enough for the issue link:
+/// `1/5 FF02:0002, in 17 [08], out 17 [08], feature 0 []` is interface 1, collection 5, usage page
+/// and usage, then the length and report IDs of each kind of report.
+fn interface_line(col: &ScanCollection) -> String {
+    let ScanCollection {
+        path: _,
+        interface,
+        collection,
+        usage_page,
+        usage,
+        input_len,
+        output_len,
+        feature_len,
+        input_ids,
+        output_ids,
+        feature_ids,
+        read_error,
+    } = col;
+    let number = |n: &Option<u8>| n.map_or("-".to_string(), |n| n.to_string());
+    let ids = |ids: &[u8]| spaced_hex(ids.iter().take(MAX_LISTED).map(|&id| Some(id)));
+    let mut line = format!(
+        "{}/{} {usage_page:04X}:{usage:04X}, in {input_len} [{}], out {output_len} [{}], \
+         feature {feature_len} [{}]",
+        number(interface),
+        number(collection),
+        ids(input_ids),
+        ids(output_ids),
+        ids(feature_ids),
+    );
+    if let Some(code) = read_error {
+        // The zeros above can simply mean "not read". The code is 0 when the failure had none.
+        line.push_str(&format!(", not verified: read error {code}"));
     }
+    line
 }
 
 impl Probe {

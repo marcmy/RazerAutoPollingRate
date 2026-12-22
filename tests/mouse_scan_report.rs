@@ -807,18 +807,12 @@ fn report_holds_the_facts() {
     assert_eq!(json["alreadySupported"], true);
     assert_eq!(json["repliesTrimmed"], false);
 
-    let layout = serde_json::json!({
-        "inputLength": 8, "outputLength": 0, "featureLength": 91,
-        "inputReportIds": "", "outputReportIds": "", "featureReportIds": "00 1F",
-    });
     assert_eq!(
-        json["collections"],
+        json["interfaces"],
         serde_json::json!([
-            {"interface": 0, "collection": null, "usagePage": "0001", "usage": "0002",
-             "layout": layout},
+            "0/- 0001:0002, in 8 [], out 0 [], feature 91 [00 1F]",
             // The same numbers, but not presented as facts.
-            {"interface": 1, "collection": 2, "usagePage": "0001", "usage": "0002",
-             "readError": 5, "unverifiedLayout": layout},
+            "1/2 0001:0002, in 8 [], out 0 [], feature 91 [00 1F], not verified: read error 5",
         ])
     );
     assert_eq!(
@@ -897,8 +891,8 @@ fn size_limit_holds_without_any_replies_to_drop() {
     assert_eq!(listed.last().unwrap()["outcome"]["hz"], 500);
     assert_eq!(listed[0]["logitech"]["featuresComplete"], false);
     assert_eq!(json["probesOmitted"], 302 - listed.len());
-    let collections = json["collections"].as_array().unwrap().len();
-    assert_eq!(json["collectionsOmitted"], 300 - collections);
+    let interfaces = json["interfaces"].as_array().unwrap().len();
+    assert_eq!(json["interfacesOmitted"], 300 - interfaces);
     assert_eq!(json["repliesTrimmed"], false);
 }
 

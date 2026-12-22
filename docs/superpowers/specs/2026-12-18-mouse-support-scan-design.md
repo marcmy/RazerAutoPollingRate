@@ -25,6 +25,6 @@ There is no polling-rate command that every brand answers, so for some mice the 
 
 ## Filing the issue
 
-`.github/ISSUE_TEMPLATE/device-support.yml` has the fields `model`, `summary` and `report`, and sets the `device-support` label. The app copies the report and opens the form with the title `Device support: <model> (VID:PID)` and as much filled in as fits. The user pastes the report if it didn't fit, and submits.
+`.github/ISSUE_TEMPLATE/device-support.yml` has the fields `model`, `summary` and `report`, and sets the `device-support` label. The app opens the form with everything filled in and the title `Device support: <model> (VID:PID)`. A report too long for the link (5,500 characters) is copied instead, and the user pastes it.
 
 The form and the label must exist on GitHub before a release contains the button.

@@ -2,8 +2,9 @@
 
 use super::report::ScanReport;
 
-/// Longer links are not opened reliably by every browser and launcher.
-pub const MAX_ISSUE_URL: usize = 2_000;
+/// GitHub answers links of 7,000 characters with an error, and from about 6,000 it forgets the
+/// fields when the user still has to sign in.
+pub const MAX_ISSUE_URL: usize = 5_500;
 
 const NEW_ISSUE: &str = "https://github.com/marcmy/RazerAutoPollingRate/issues/new";
 
@@ -46,8 +47,10 @@ pub fn issue_link(report: &ScanReport) -> IssueLink {
 fn percent_encoded(text: &str) -> String {
     let mut out = String::new();
     for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+        if byte.is_ascii_alphanumeric() || b"-._~:,/".contains(&byte) {
             out.push(char::from(byte));
+        } else if byte == b' ' {
+            out.push('+');
         } else {
             out.push_str(&format!("%{byte:02X}"));
         }

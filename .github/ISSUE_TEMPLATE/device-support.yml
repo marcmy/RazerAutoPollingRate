@@ -26,7 +26,7 @@ body:
     id: report
     attributes:
       label: Full report
-      description: The app copies this for you. Click in the box and press Ctrl+V.
+      description: The app fills this in. If the box is empty, click in it and press Ctrl+V.
       render: json
     validations:
       required: true

@@ -43,7 +43,7 @@ pub fn probe(io: &mut GuardedIo<'_>, target: &ScanTarget) -> Result<Vec<ProbeRes
             outcome,
             replies,
             tested_on_hardware,
-            app_has_code: false,
+            app_has_code: true,
             hidpp: None,
         });
         if found {

@@ -12,7 +12,9 @@ use razerautopollingrate::app::controller::WorkerCommand;
 use razerautopollingrate::app::scan_session::{PostWorker, ScanRunner};
 use razerautopollingrate::hardware::scan::issue::{issue_link, MAX_ISSUE_URL};
 use razerautopollingrate::hardware::scan::report::ScanReport;
-use razerautopollingrate::hardware::scan::{ScanEvent, ScanRequest, ScanTarget};
+use razerautopollingrate::hardware::scan::{
+    ProbeOutcome, ProbeResult, Protocol, ScanEvent, ScanRequest, ScanTarget,
+};
 use razerautopollingrate::platform::dialogs::is_allowed_external_url;
 
 fn request(target: ScanTarget, model: &str) -> ScanRequest {
@@ -45,8 +47,8 @@ fn fields(url: &str) -> Vec<(String, String)> {
                 bytes.push(u8::from_str_radix(digits, 16).unwrap());
                 rest = &after[2..];
             } else {
-                assert!(byte.is_ascii_alphanumeric() || b"-._~".contains(&byte));
-                bytes.push(byte);
+                assert!(byte.is_ascii_alphanumeric() || b"-._~:,/+".contains(&byte));
+                bytes.push(if byte == b'+' { b' ' } else { byte });
                 rest = after;
             }
         }
@@ -64,7 +66,8 @@ fn issue_link_prefills_the_form_and_survives_special_characters() {
     let link = issue_link(&report);
     assert!(is_allowed_external_url(&link.url));
     assert!(link.url.len() <= MAX_ISSUE_URL);
-    let mut expected = vec![
+    assert!(link.report_included);
+    let expected = vec![
         ("template".to_string(), "device-support.yml".to_string()),
         (
             "title".to_string(),
@@ -72,17 +75,38 @@ fn issue_link_prefills_the_form_and_survives_special_characters() {
         ),
         ("model".to_string(), model.to_string()),
         ("summary".to_string(), report.summary()),
+        ("report".to_string(), report.to_json()),
     ];
-    if link.report_included {
-        expected.push(("report".to_string(), report.to_json()));
-    }
     assert_eq!(fields(&link.url), expected);
+}
+
+/// As long as the report of a real wireless Pulsar: ten interfaces and three replies.
+#[test]
+fn an_ordinary_report_fits_in_the_link() {
+    let mut t = wire_target(0x3710, 0x5406);
+    t.collections = vec![t.collections[1].clone(); 10];
+    let replies = vec![vec![0x5A; 17], vec![0xA5; 17], vec![0x06; 8]];
+    let probe = ProbeResult {
+        protocol: Protocol::PulsarNordic,
+        interface: Some(1),
+        collection: Some(5),
+        outcome: ProbeOutcome::Rate { hz: 500 },
+        replies,
+        tested_on_hardware: true,
+        app_has_code: true,
+        hidpp: None,
+    };
+    let request = request(t, "Pulsar X2 CrazyLight");
+    let probes = [probe.clone(), probe];
+    let link = issue_link(&ScanReport::with_private_names(&request, &probes, &[]));
+    println!("{} characters", link.url.len());
+    assert!(link.report_included);
 }
 
 #[test]
 fn issue_link_leaves_out_what_does_not_fit() {
     let mut big = wire_target(0x1038, 0x1234);
-    big.collections = vec![big.collections[1].clone(); 40];
+    big.collections = vec![big.collections[1].clone(); 200];
     for model in ["Mouse".to_string(), "🖱".repeat(500)] {
         let request = request(big.clone(), &model);
         let link = issue_link(&ScanReport::with_private_names(&request, &[], &[]));

@@ -2040,7 +2040,7 @@ fn pulsar_unknown_product_reads_rate_without_writing() {
     assert_eq!(result.protocol, Protocol::PulsarNordic);
     assert_eq!(result.interface, Some(1));
     assert_eq!(result.replies, vec![profile, memory]);
-    assert!(!result.tested_on_hardware && !result.app_has_code);
+    assert!(!result.tested_on_hardware && result.app_has_code);
     assert!(result.hidpp.is_none());
     // Exactly the two reads, and never the write command.
     let commands: Vec<u8> = hid.sent().iter().map(|packet| packet[1]).collect();
