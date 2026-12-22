@@ -1,0 +1,32 @@
+name: Mouse support request
+description: Ask for a mouse to be supported, using the scan in Settings > Diagnostics.
+title: "Device support: "
+labels: ["device-support"]
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        In the app, open Settings > Diagnostics and choose "Scan my mouse". Its last step opens
+        this form with most of it filled in.
+  - type: input
+    id: model
+    attributes:
+      label: Mouse model
+      description: Brand and model, as printed on the box or the mouse.
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Add anything else you know, such as which software you use to change its polling rate.
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Full report
+      description: The app fills this in. If the box is empty, click in it and press Ctrl+V.
+      render: json
+    validations:
+      required: true

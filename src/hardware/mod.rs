@@ -11,6 +11,7 @@ pub mod raw_input;
 pub mod razer_backend;
 pub mod razer_reports;
 pub mod runtime;
+pub mod scan;
 pub mod telemetry;
 pub mod turbo;
 pub mod win_hid;

@@ -36,6 +36,7 @@ use crate::hardware::pulsar_backend::{CrazyLightDiscoveryCache, PulsarCrazyLight
 use crate::hardware::raw_input::{RawMouseEvent, RawMouseFilter};
 use crate::hardware::razer_backend::{NusbRazerUsbProvider, RazerBackend};
 use crate::hardware::runtime::{select_preferred_mouse_backend, CheckGuard, GuardRunResult};
+use crate::hardware::scan::wire::CancelFlag;
 use crate::hardware::telemetry::{
     format_mouse_telemetry, MouseTelemetryReader, BATTERY_REFRESH_MS,
     WIRELESS_BACKGROUND_BATTERY_REFRESH_MS,
@@ -304,6 +305,12 @@ pub enum WorkerCommand {
         release: ReleaseInfo,
         install: bool,
     },
+    /// A mouse scan wants the mouse to itself. `ready` is answered once no check is running.
+    ScanStarted {
+        ready: std::sync::mpsc::Sender<()>,
+        cancel: CancelFlag,
+    },
+    ScanEnded,
     Shutdown,
 }
 
@@ -398,6 +405,8 @@ pub struct SharedAppRuntime {
     pub picking_window: AtomicBool,
     pub worker_wants_mouse_wake: AtomicBool,
     pub session_or_display_inactive: AtomicBool,
+    /// The device path of the mouse that was used last, of any brand.
+    pub last_moved_mouse: Arc<Mutex<Option<String>>>,
     worker_signal: Arc<WorkerSignal>,
     ui_hwnd: Mutex<isize>,
     settings_hwnd: Mutex<isize>,
@@ -519,6 +528,9 @@ fn get_polling_rate_icon_name(polling_rate: u32, is_active: bool) -> String {
     }
 }
 
+/// How long quitting waits for a cancelled scan. One read can take a few seconds to give up.
+const SCAN_STOP_TIMEOUT: Duration = Duration::from_secs(6);
+
 struct BackendEngine {
     shared: Arc<SharedAppRuntime>,
     settings: AppSettings,
@@ -557,6 +569,8 @@ struct BackendEngine {
     next_auto_update_check: Option<Instant>,
     updates_enabled_env: bool,
     scoop_managed: bool,
+    /// Mouse scans that have started and not ended. No check runs while there is one.
+    active_scans: Vec<CancelFlag>,
 }
 
 impl BackendEngine {
@@ -654,6 +668,7 @@ impl BackendEngine {
             next_auto_update_check,
             updates_enabled_env,
             scoop_managed,
+            active_scans: Vec::new(),
         }
     }
 
@@ -814,6 +829,10 @@ impl BackendEngine {
     }
 
     fn run_guarded_check(&mut self, first_run: bool) {
+        if !self.active_scans.is_empty() {
+            // `ScanEnded` runs a full check, which picks up whatever this one was for.
+            return;
+        }
         let res = self.check_guard.try_run(|| ());
         match res {
             GuardRunResult::Skipped => {
@@ -2482,6 +2501,10 @@ impl BackendEngine {
             deadline = Some(deadline.map_or(rem, |d| d.min(rem)));
         }
 
+        if !self.active_scans.is_empty() {
+            return deadline;
+        }
+
         // 2. Short one-shot post-transition settle re-check after WinEvent focus changes
         if let Some(settle) = self.foreground_settle_deadline {
             let rem = settle.saturating_duration_since(Instant::now());
@@ -2607,6 +2630,35 @@ impl BackendEngine {
         })
     }
 
+    /// Makes the next check read everything from the mouse again.
+    fn forget_mouse_state(&mut self) {
+        self.inactive_screen_checks.reset();
+        self.idle_policy.reset();
+        self.verified_wireless_state = None;
+        self.last_active_profile = None;
+        self.foreground_cache.clear();
+        self.force_usb_refresh = true;
+    }
+
+    /// Cancels running scans and waits for them, so that they don't overlap the final check.
+    fn stop_scans(&mut self) {
+        for cancel in &self.active_scans {
+            cancel.cancel();
+        }
+        let deadline = Instant::now() + SCAN_STOP_TIMEOUT;
+        while !self.active_scans.is_empty() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            for cmd in self.shared.worker_signal.drain_or_wait(Some(left)) {
+                if matches!(cmd, WorkerCommand::ScanEnded) {
+                    self.active_scans.pop();
+                }
+            }
+        }
+    }
+
     fn run_loop(mut self) {
         // Initial startup check
         self.run_guarded_check(true);
@@ -2702,13 +2754,20 @@ impl BackendEngine {
                         close_all_native_hid_output_handles();
                     }
                     WorkerCommand::SystemResumed => {
-                        self.inactive_screen_checks.reset();
-                        self.idle_policy.reset();
-                        self.verified_wireless_state = None;
-                        self.last_active_profile = None;
-                        self.foreground_cache.clear();
-                        self.force_usb_refresh = true;
+                        self.forget_mouse_state();
                         need_check = true;
+                    }
+                    WorkerCommand::ScanStarted { ready, cancel } => {
+                        self.active_scans.push(cancel);
+                        close_all_native_hid_output_handles();
+                        let _ = ready.send(());
+                    }
+                    WorkerCommand::ScanEnded => {
+                        self.active_scans.pop();
+                        if self.active_scans.is_empty() {
+                            self.forget_mouse_state();
+                            need_check = true;
+                        }
                     }
                     WorkerCommand::RawMouse(ev) => match ev {
                         RawMouseEvent::Mouse { identity, .. } => {
@@ -2816,6 +2875,7 @@ impl BackendEngine {
             }
         }
 
+        self.stop_scans();
         // Clean shutdown: reset idle policy and turn CrazyLight Turbo Mode off if used!
         self.idle_policy.reset();
         if self.turbo_automation_used {
@@ -2866,9 +2926,11 @@ pub fn run_native_app() -> i32 {
         GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47);
 
     use crate::hardware::raw_input::{handle_wm_input, register_raw_mouse_input};
+    use crate::hardware::win_hid::native_hid_platform;
     use crate::platform::hotkey::{
         register_pick_window_f3, unregister_pick_window_f3, HOTKEY_ID_PICK_WINDOW,
     };
+    use crate::platform::windows_version::windows_build;
     use crate::process::win_events::ForegroundEventHook;
     use crate::tray::icons::create_hicon_from_bgra;
     use crate::tray::shell_tray::win32_tray::{
@@ -2878,6 +2940,7 @@ pub fn run_native_app() -> i32 {
         MENU_ID_CHECK_UPDATES, MENU_ID_EXIT, MENU_ID_PICK_WINDOW, MENU_ID_SETTINGS,
         MENU_ID_TOGGLE_ENABLED,
     };
+    use crate::ui::scan_view::ScanServices;
     use crate::ui::settings_window::SettingsWindowContent;
     use crate::ui::update_windows::{
         UpdateChangelogContent, UpdateProgressContent, UpdatePromptContent,
@@ -2962,6 +3025,7 @@ pub fn run_native_app() -> i32 {
         picking_window: AtomicBool::new(false),
         worker_wants_mouse_wake: AtomicBool::new(true),
         session_or_display_inactive: AtomicBool::new(false),
+        last_moved_mouse: Arc::new(Mutex::new(None)),
         worker_signal: Arc::clone(&worker_signal),
         ui_hwnd: Mutex::new(0),
         settings_hwnd: Mutex::new(0),
@@ -3085,11 +3149,20 @@ pub fn run_native_app() -> i32 {
         let cfg_path = shared.paths.config_ini.clone();
         let logs_dir = shared.paths.diagnostic_logs_dir.clone();
 
+        let shared_scan = Arc::clone(&shared);
+        let scan_services = ScanServices {
+            hid: native_hid_platform(),
+            post_worker: Arc::new(move |cmd| shared_scan.post_worker(cmd)),
+            last_moved: Arc::clone(&shared.last_moved_mouse),
+            app_version: shared.app_display_version.clone(),
+            windows_build: windows_build(),
+        };
         let content = SettingsWindowContent::new(
             snapshot,
             bridge,
             cfg_path,
             logs_dir,
+            scan_services,
             move |act| match act {
                 SettingsUiAction::Save { revision, payload } => {
                     shared_cb.post_worker(WorkerCommand::SaveSettings { revision, payload });
@@ -3409,6 +3482,16 @@ pub fn run_native_app() -> i32 {
                     let st = b.as_mut()?;
                     let now_ms = monotonic_ms(st.shared.start_instant);
                     let ev = handle_wm_input(lparam, &mut st.raw_filter, now_ms)?;
+                    // Such an event comes about once a second at most, not for every packet.
+                    if let RawMouseEvent::Mouse { device_path, .. }
+                    | RawMouseEvent::InputHeartbeat { device_path, .. } = &ev
+                    {
+                        if let Ok(mut last) = st.shared.last_moved_mouse.lock() {
+                            if last.as_ref() != Some(device_path) {
+                                *last = Some(device_path.clone());
+                            }
+                        }
+                    }
                     let (raw_triggered, mouse_changed, was_suppressed) =
                         if let Ok(mut tracker) = st.shared.activity_tracker.lock() {
                             let prev_gen = tracker.selection_generation();
