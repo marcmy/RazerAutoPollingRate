@@ -18,6 +18,7 @@
 
 ### Fixed
 
+- Fixed the Settings window and update windows using up to a full CPU core while open. They now use next to none while untouched and far less while the mouse moves over them.
 - Fixed settings edits being lost when an earlier asynchronous save completes. Pending changes are preserved and library rescans wait for the latest save to finish successfully.
 
 - Fixed fixed-directory automatic update staging by extracting the verified update package directly with Windows native tar, validating the extracted version and executable, and retaining extraction diagnostics on failure.

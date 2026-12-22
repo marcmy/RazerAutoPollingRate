@@ -18,6 +18,35 @@ struct CpuTexture {
 #[derive(Debug, Default)]
 pub struct SoftwareRenderer {
     textures: HashMap<TextureId, CpuTexture>,
+    /// What the framebuffer holds now, as long as no texture has changed since.
+    last_frame: Option<Frame>,
+}
+
+#[derive(Debug)]
+struct Frame {
+    width: usize,
+    height: usize,
+    pixels_per_point: f32,
+    clear_bgra: [u8; 4],
+    primitives: Vec<ClippedPrimitive>,
+}
+
+impl Frame {
+    fn looks_like(&self, other: &Frame) -> bool {
+        let same = |(a, b): (&ClippedPrimitive, &ClippedPrimitive)| {
+            a.clip_rect == b.clip_rect
+                && match (&a.primitive, &b.primitive) {
+                    (Primitive::Mesh(a), Primitive::Mesh(b)) => a == b,
+                    _ => false,
+                }
+        };
+        self.width == other.width
+            && self.height == other.height
+            && self.pixels_per_point == other.pixels_per_point
+            && self.clear_bgra == other.clear_bgra
+            && self.primitives.len() == other.primitives.len()
+            && self.primitives.iter().zip(&other.primitives).all(same)
+    }
 }
 
 impl SoftwareRenderer {
@@ -26,6 +55,9 @@ impl SoftwareRenderer {
     }
 
     pub fn apply_textures_delta(&mut self, delta: &mut TexturesDelta) {
+        if !delta.set.is_empty() {
+            self.last_frame = None;
+        }
         for (id, updates) in delta.set.drain() {
             for image_delta in updates {
                 let (src_w, src_h, src_pixels) = extract_premultiplied_rgba(&image_delta.image);
@@ -64,6 +96,48 @@ impl SoftwareRenderer {
         for id in delta.free.drain() {
             self.textures.remove(&id);
         }
+    }
+
+    /// Makes the next `paint_if_changed` draw, for when it gets a new framebuffer.
+    pub fn forget_last_frame(&mut self) {
+        self.last_frame = None;
+    }
+
+    /// Draws unless the framebuffer, which must be the one from the last call, already shows
+    /// exactly this. Returns whether it drew.
+    pub fn paint_if_changed(
+        &mut self,
+        width: usize,
+        height: usize,
+        pixels_per_point: f32,
+        clear_bgra: [u8; 4],
+        primitives: Vec<ClippedPrimitive>,
+        out_bgra: &mut [u8],
+    ) -> bool {
+        let frame = Frame {
+            width,
+            height,
+            pixels_per_point,
+            clear_bgra,
+            primitives,
+        };
+        if self
+            .last_frame
+            .as_ref()
+            .is_some_and(|last| last.looks_like(&frame))
+        {
+            return false;
+        }
+        self.paint(
+            width,
+            height,
+            pixels_per_point,
+            clear_bgra,
+            &frame.primitives,
+            out_bgra,
+        );
+        self.last_frame = Some(frame);
+        true
     }
 
     pub fn paint(
@@ -192,6 +266,18 @@ fn blend_premul_over_bgra(dst: &mut [u8], sr: u8, sg: u8, sb: u8, sa: u8) {
     dst[3] = sa.saturating_add(((u16::from(dst[3]) * inv + 127) / 255) as u8);
 }
 
+/// Blends one colour over a run of pixels.
+fn fill_span(row: &mut [u8], [r, g, b, a]: [u8; 4]) {
+    let pixels = row.as_chunks_mut::<4>().0;
+    if a == 255 {
+        pixels.fill([b, g, r, 255]);
+    } else if a != 0 {
+        for px in pixels {
+            blend_premul_over_bgra(px, r, g, b, a);
+        }
+    }
+}
+
 #[inline(always)]
 fn sample_texture_bilinear(tex: &CpuTexture, u: f32, v: f32) -> [u8; 4] {
     if tex.width == 0 || tex.height == 0 {
@@ -317,10 +403,8 @@ fn try_rasterize_quad(
     if untextured || texture.is_none() {
         for y in start_y..end_y {
             let row_off = (y as usize) * fb_width * 4;
-            for x in start_x..end_x {
-                let off = row_off + (x as usize) * 4;
-                blend_premul_over_bgra(&mut out_bgra[off..off + 4], vr, vg, vb, va);
-            }
+            let row = row_off + start_x as usize * 4..row_off + end_x as usize * 4;
+            fill_span(&mut out_bgra[row], [vr, vg, vb, va]);
         }
         return true;
     }
@@ -411,20 +495,44 @@ fn rasterize_triangle(
     for py in min_y..max_y {
         let fy = py as f32 + 0.5;
         let row_off = (py as usize) * fb_width * 4;
-        for px in min_x..max_x {
+        let inside = |px: i32| {
+            let fx = px as f32 + 0.5;
+            edge_fn(x1, y1, x2, y2, fx, fy) >= 0.0
+                && edge_fn(x2, y2, x0, y0, fx, fy) >= 0.0
+                && edge_fn(x0, y0, x1, y1, fx, fy) >= 0.0
+        };
+        // A row of a triangle is one run of pixels. Estimate its ends from the edges, one pixel
+        // too wide, then let the exact test decide: long thin triangles are mostly empty space.
+        let (mut from, mut to) = (min_x as f32, max_x as f32);
+        for (ax, ay, bx, by) in [(x1, y1, x2, y2), (x2, y2, x0, y0), (x0, y0, x1, y1)] {
+            let slope = by - ay;
+            let crossing = ax + (fy - ay) * (bx - ax) / slope;
+            if slope > 0.0 {
+                from = from.max(crossing - 2.0);
+            } else if slope < 0.0 {
+                to = to.min(crossing + 2.0);
+            }
+        }
+        let (mut from, mut to) = (from.floor() as i32, to.ceil() as i32);
+        while from < to && !inside(from) {
+            from += 1;
+        }
+        while from < to && !inside(to - 1) {
+            to -= 1;
+        }
+        if from >= to {
+            continue;
+        }
+        if uniform_color && (untextured || texture.is_none()) {
+            let row = row_off + from as usize * 4..row_off + to as usize * 4;
+            fill_span(&mut out_bgra[row], c0);
+            continue;
+        }
+        for px in from..to {
             let fx = px as f32 + 0.5;
             let w0 = edge_fn(x1, y1, x2, y2, fx, fy);
-            if w0 < 0.0 {
-                continue;
-            }
             let w1 = edge_fn(x2, y2, x0, y0, fx, fy);
-            if w1 < 0.0 {
-                continue;
-            }
             let w2 = edge_fn(x0, y0, x1, y1, fx, fy);
-            if w2 < 0.0 {
-                continue;
-            }
 
             let l0 = w0 * inv_area;
             let l1 = w1 * inv_area;

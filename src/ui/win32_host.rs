@@ -14,6 +14,15 @@ pub struct WindowConfig {
     pub always_on_top: bool,
 }
 
+/// Tells egui about the modifier keys only when they changed. egui answers any event by asking for
+/// another frame, so sending this with every frame would redraw the window forever.
+pub fn modifiers_event(
+    known: &mut Option<egui::Modifiers>,
+    now: egui::Modifiers,
+) -> Option<egui::Event> {
+    (known.replace(now) != Some(now)).then_some(egui::Event::ModifiersChanged(now))
+}
+
 pub trait EguiWindowContent {
     fn ui(&mut self, root: &mut egui::Ui, palette: &AppPalette, hwnd: isize) -> WindowControl;
     fn on_closed(&mut self) {}
@@ -91,6 +100,9 @@ pub mod win32_impl {
             .collect()
     }
 
+    /// The shortest time between two redraws.
+    const FRAME: Duration = Duration::from_millis(16);
+
     struct DibSurface {
         width: usize,
         height: usize,
@@ -165,7 +177,12 @@ pub mod win32_impl {
         renderer: SoftwareRenderer,
         surface: Option<DibSurface>,
         events: Vec<Event>,
+        /// The modifier keys egui was last told about, if it still holds that state.
+        known_modifiers: Option<egui::Modifiers>,
         start_time: Instant,
+        last_paint: Option<Instant>,
+        /// A `TIMER_REPAINT` of at most one frame is already running.
+        repaint_soon: bool,
         dpi: u32,
         current_cursor: egui::CursorIcon,
         pending_high_surrogate: Option<u16>,
@@ -186,6 +203,7 @@ pub mod win32_impl {
                 .unwrap_or(true);
             if needs_new {
                 self.surface = DibSurface::new(w, h);
+                self.renderer.forget_last_frame();
             }
         }
 
@@ -202,7 +220,10 @@ pub mod win32_impl {
 
                 let ppp = self.pixels_per_point();
                 let mut events = std::mem::take(&mut self.events);
-                events.push(Event::ModifiersChanged(current_modifiers()));
+                events.extend(modifiers_event(
+                    &mut self.known_modifiers,
+                    current_modifiers(),
+                ));
                 let raw_input = RawInput {
                     screen_rect: Some(Rect::from_min_size(
                         Pos2::ZERO,
@@ -246,8 +267,14 @@ pub mod win32_impl {
 
                 let clear_bgra = self.palette.clear_bgra();
                 if let Some(surface) = &mut self.surface {
-                    self.renderer
-                        .paint(w, h, ppp, clear_bgra, &primitives, surface.pixels_mut());
+                    self.renderer.paint_if_changed(
+                        w,
+                        h,
+                        ppp,
+                        clear_bgra,
+                        primitives,
+                        surface.pixels_mut(),
+                    );
                     let mut ps = PAINTSTRUCT::default();
                     let hdc = BeginPaint(hwnd, &mut ps);
                     let _ = BitBlt(
@@ -279,8 +306,10 @@ pub mod win32_impl {
                     .map(|v| v.repaint_delay)
                     .unwrap_or(Duration::MAX);
                 let _ = KillTimer(Some(hwnd), TIMER_REPAINT);
-                if repaint_delay == Duration::ZERO {
-                    let _ = SetTimer(Some(hwnd), TIMER_REPAINT, 16, None);
+                self.last_paint = Some(Instant::now());
+                self.repaint_soon = repaint_delay <= FRAME;
+                if self.repaint_soon {
+                    let _ = SetTimer(Some(hwnd), TIMER_REPAINT, FRAME.as_millis() as u32, None);
                 } else if repaint_delay < Duration::from_secs(3600) {
                     let ms = repaint_delay.as_millis().clamp(16, 60_000) as u32;
                     let _ = SetTimer(Some(hwnd), TIMER_REPAINT, ms, None);
@@ -505,6 +534,7 @@ pub mod win32_impl {
             WM_TIMER => {
                 if wparam.0 == TIMER_REPAINT {
                     let _ = KillTimer(Some(hwnd), TIMER_REPAINT);
+                    state.repaint_soon = false;
                     request_repaint(hwnd);
                 }
                 LRESULT(0)
@@ -543,8 +573,19 @@ pub mod win32_impl {
             }
             WM_MOUSEMOVE => {
                 let pos = mouse_pos_from_lparam(lparam, state.pixels_per_point());
-                state.events.push(Event::PointerMoved(pos));
-                request_repaint(hwnd);
+                // Only the newest position matters, unless a click came in between.
+                if let Some(Event::PointerMoved(last)) = state.events.last_mut() {
+                    *last = pos;
+                } else {
+                    state.events.push(Event::PointerMoved(pos));
+                }
+                // Gaming mice report thousands of moves a second: draw at most once a frame.
+                if state.last_paint.is_none_or(|t| t.elapsed() >= FRAME) {
+                    request_repaint(hwnd);
+                } else if !state.repaint_soon {
+                    state.repaint_soon = true;
+                    let _ = SetTimer(Some(hwnd), TIMER_REPAINT, FRAME.as_millis() as u32, None);
+                }
                 LRESULT(0)
             }
             WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
@@ -649,11 +690,13 @@ pub mod win32_impl {
                 LRESULT(0)
             }
             WM_SETFOCUS => {
+                state.known_modifiers = None;
                 state.events.push(Event::WindowFocused(true));
                 request_repaint(hwnd);
                 LRESULT(0)
             }
             WM_KILLFOCUS => {
+                state.known_modifiers = None;
                 state.events.push(Event::WindowFocused(false));
                 request_repaint(hwnd);
                 LRESULT(0)
@@ -704,7 +747,10 @@ pub mod win32_impl {
             renderer: SoftwareRenderer::new(),
             surface: None,
             events: Vec::new(),
+            known_modifiers: None,
             start_time: Instant::now(),
+            last_paint: None,
+            repaint_soon: false,
             dpi: 96,
             current_cursor: egui::CursorIcon::Default,
             pending_high_surrogate: None,
