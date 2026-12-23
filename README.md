@@ -1,6 +1,6 @@
 # Razer Auto Polling Rate
 
-A lightweight, native Rust Windows tray app for automatically switching polling rates on supported Razer and Pulsar gaming mice based on the app or game you are using — with zero Electron, Node.js, WebView2, or runtime PowerShell helpers.
+A lightweight, native Rust Windows tray app for automatically switching polling rates on supported Razer, Pulsar and Logitech gaming mice based on the app or game you are using — with zero Electron, Node.js, WebView2, or runtime PowerShell helpers.
 
 This maintained fork provides event-driven foreground-window switching (`SetWinEventHook`), native Win32 Raw Input & HID/USB device support, full executable path rules, a native Settings GUI, validated Pulsar X2 CrazyLight support, per-game CrazyLight Turbo Mode automation, safer config parsing, comprehensive Rust regression tests, CI, and Windows Inno Setup / portable / Scoop packaging. See [docs/benchmarks.md](docs/benchmarks.md) for measured startup, memory, CPU, installer size, and switching-latency comparisons against the previous Electron implementation.
 
@@ -35,6 +35,7 @@ The automatic backend currently supports:
 - **Razer:** HyperPolling devices handled by the included USB report logic. Razer remains the preferred backend when both supported vendors are connected.
 - **Pulsar X2 CrazyLight (VID `3710`, PID `5406`):** hardware-validated polling-rate control on interface 1 / Col05 using the 17-byte Nordic HID protocol. Turbo Mode is exposed only after the app successfully reads the setting from the detected CrazyLight, so firmware without that capability does not show the per-game Turbo option.
 - **CrazyLight over USB cable (VID `3710`, PID `3414` or `3524`):** shows the wired connection, estimated battery percentage and charging state. Cable support is currently read-only; automatic polling-rate and Turbo changes resume through the wireless dongle after unplugging the cable. The original `3414` model is limited to 1000 Hz; newer firmware's wired limits can differ.
+- **Logitech PRO X3 SUPERSTRIKE (receiver VID `046D`, PID `C54F`):** experimental polling-rate control up to the highest rate the mouse offers, through the wireless receiver only. The app asks the mouse for its name and leaves any other Logitech mouse on that receiver alone. The mouse refuses rate changes while it uses its onboard memory profile, which it does whenever G HUB is closed. Either keep G HUB running with On-Board Memory Mode off, or turn on **Switch off the onboard profile when needed** in Settings. The app then switches the profile off while another rate is needed, and back on when the profile's own rate is wanted again, when you disable detection or when the app exits. It keeps the DPI, but button and click settings from the profile may not apply in the meantime. Battery level is not shown.
 
 Unknown Pulsar product IDs are diagnostics-only and receive no protocol traffic, unless you choose to scan that mouse (see below).
 
@@ -64,6 +65,8 @@ On Windows, the validated wireless CrazyLight (`3710:5406`) stops configuration 
 While the mouse is in use, verified CrazyLight settings are not re-read every check: unlike Razer mice, where Synapse can change the rate behind RAPR's back, nothing else rewrites them. Rate and Turbo are read again only when the target rate, Turbo setting, matched game, or receiver connection changes, after a failed check, and on the first check after idle. The only routine traffic while the mouse moves is the once-a-minute battery read.
 
 Real movement, buttons or scrolling resume checks immediately. Changes to the requested game/desktop rate or Turbo setting, receiver reconnects and cable changes also trigger fresh verification; battery data is refreshed after resuming. If passive input monitoring is unavailable or settings verification fails, normal checking continues. Razer, wired CrazyLight and unknown Pulsar device handling retain their existing behavior.
+
+The Logitech mouse is left alone after ten idle seconds in the same way. While it is in use its rate is checked regularly, because G HUB can change it.
 
 ## Settings
 
@@ -184,7 +187,7 @@ If Windows exposes the full executable path, the picked rule uses the full path.
 
 ### Supported mouse not found
 
-Make sure a supported Razer device or the validated Pulsar X2 CrazyLight is connected and not blocked by another process. The tray tooltip should show an error instead of crashing the app.
+Make sure a supported Razer device, the validated Pulsar X2 CrazyLight or the Logitech PRO X3 SUPERSTRIKE is connected and not blocked by another process. The tray tooltip should show an error instead of crashing the app.
 
 ### Synapse shows the wrong rate
 

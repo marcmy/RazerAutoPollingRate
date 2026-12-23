@@ -986,7 +986,13 @@ fn hidpp_setter_is_rejected() {
     let t = wire_target(0x046D, 0xC094);
     let col = &t.collections[1];
     let hid = fake(&t);
-    let features = [(0x0001, 1), (0x0005, 2), (0x8060, 9), (0x8061, 10)];
+    let features = [
+        (0x0001, 1),
+        (0x0005, 2),
+        (0x8060, 9),
+        (0x8061, 10),
+        (0x8100, 11),
+    ];
     for (feature, index) in features {
         on_lookup(&hid, 1, feature, vec![hidpp(1, 0, 0x0B, &[index])]);
     }
@@ -1002,7 +1008,8 @@ fn hidpp_setter_is_rejected() {
         (0x0001, 2),
         (0x0005, 3),
         (0x8060, 2),
-        (0x8061, 0),
+        (0x8061, 3),
+        (0x8100, 3),
         (0x0003, 0),
     ] {
         for function in first_refused..=u8::MAX {
@@ -1012,6 +1019,13 @@ fn hidpp_setter_is_rejected() {
                 "{feature:04X} function {function}"
             );
         }
+    }
+    // The newer rate and profile features allow only some of the functions below those.
+    for (feature, function) in [(0x8061, 0), (0x8100, 0), (0x8100, 1)] {
+        assert_eq!(
+            io.hidpp_request(col, 1, feature, function, [0; 3]),
+            Err(ScanIoError::NotAllowed)
+        );
     }
     // Parameters a function does not take are padding, and padding must be zero.
     for (feature, function, params) in [
@@ -1025,6 +1039,9 @@ fn hidpp_setter_is_rejected() {
         (0x0005, 2, [1, 0, 0]),
         (0x8060, 0, [1, 0, 0]),
         (0x8060, 1, [1, 0, 0]),
+        (0x8061, 1, [1, 0, 0]),
+        (0x8061, 2, [1, 1, 0]),
+        (0x8100, 2, [1, 0, 0]),
     ] {
         assert_eq!(
             io.hidpp_request(col, 1, feature, function, params),

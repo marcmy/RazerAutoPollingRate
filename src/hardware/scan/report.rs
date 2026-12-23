@@ -89,6 +89,10 @@ struct LogitechDevice {
     /// Spaced hex.
     features: String,
     features_complete: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    supported_rates: Vec<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    onboard_profile: Option<bool>,
 }
 
 /// What `to_json` writes: the report with as many list entries as fit.
@@ -442,6 +446,8 @@ impl Probe {
                 name: name.map(|name| cleaner.text(name, MAX_NAME_CHARS)),
                 features: features.join(" "),
                 features_complete: device.features_complete && device.features.len() <= MAX_LISTED,
+                supported_rates: device.supported_rates.clone(),
+                onboard_profile: device.onboard_profile,
             }
         });
         // The Logitech reader keeps payloads, which have no report ID in front.

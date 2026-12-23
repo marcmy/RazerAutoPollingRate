@@ -42,6 +42,7 @@ fn config_ini_serializes_settings_game_folders_and_ordered_rules() {
         autostart: false,
         automatic_update_checks: false,
         background_battery_polling: false,
+        override_onboard_profile: true,
         diagnostic_logging: true,
         verbose_diagnostic_logging: true,
         polling_check_interval_ms: 500,
@@ -57,6 +58,10 @@ fn config_ini_serializes_settings_game_folders_and_ordered_rules() {
     assert!(text.contains("autostart=false"));
     assert!(text.contains("auto_check_updates=false"));
     assert!(text.contains("background_battery_polling=false"));
+    assert!(text.contains("override_onboard_profile=true"));
+    assert!(parse_app_config(&text).settings.override_onboard_profile);
+    let older = parse_app_config("[settings]\nautostart=false\n");
+    assert!(!older.settings.override_onboard_profile);
     assert!(text.contains("diagnostic_logging=true"));
     assert!(text.contains("verbose_diagnostic_logging=true"));
     assert!(text.contains("polling_check_interval_ms=500"));

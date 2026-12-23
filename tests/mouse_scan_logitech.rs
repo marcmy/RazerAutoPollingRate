@@ -55,7 +55,7 @@ fn index_of(features: &[u16], feature: u16) -> u8 {
 /// scripting its own before calling this.
 fn script_device(hid: &ScriptedHid, d: u8, device_type: u8, features: &[u16], rate: u8) {
     hid.on_output(&[0x11, d, 0, 0x1B], vec![hidpp(d, 0, 0x1B, &[4, 2, 0x5A])]);
-    for feature in [0x0001, 0x0005, 0x8060, 0x8061] {
+    for feature in [0x0001, 0x0005, 0x8060, 0x8061, 0x8100] {
         let index = index_of(features, feature);
         on_lookup(hid, d, feature, vec![hidpp(d, 0, 0x0B, &[index])]);
     }
@@ -76,6 +76,8 @@ fn script_device(hid: &ScriptedHid, d: u8, device_type: u8, features: &[u16], ra
         answer(0x0001, 0x1B, &[i as u8 + 1], &feature.to_be_bytes());
     }
     answer(0x8060, 0x1B, &[], &[rate]);
+    // 1, 2, 4 and 8 ms.
+    answer(0x8060, 0x0B, &[], &[0x8B]);
 }
 
 /// A mouse that answers at 0xFF, as a wired one does.
@@ -120,8 +122,8 @@ fn hidpp_reads_rate_and_feature_list_for_a_wired_mouse() {
         interface: Some(1),
         collection: None,
         outcome: ProbeOutcome::Rate { hz: 1000 },
-        // Where 0x0005 is, the type, where 0x8060 is, the rate, where 0x0001 is.
-        replies: [3, MOUSE, 5, 1, 1].map(|b| payload(&[b])).to_vec(),
+        // Where 0x0005 is, the type, where 0x8060 is, the rate, the rates, where 0x0001 is.
+        replies: [3, MOUSE, 5, 1, 0x8B, 1].map(|b| payload(&[b])).to_vec(),
         tested_on_hardware: false,
         app_has_code: false,
         hidpp: Some(HidppSummary {
@@ -129,6 +131,8 @@ fn hidpp_reads_rate_and_feature_list_for_a_wired_mouse() {
             name: Some(NAME.to_string()),
             features: FEATURES.to_vec(),
             features_complete: true,
+            supported_rates: vec![125, 250, 500, 1000],
+            onboard_profile: None,
         }),
     };
     assert_eq!(results, [expected]);
@@ -214,24 +218,58 @@ fn hidpp_ignores_replies_meant_for_other_software() {
     assert!(!results[0].replies.contains(&payload(&[8])));
 }
 
+/// Scripts the newer rate feature: 125 to 8000 Hz wirelessly, up to 1000 Hz by cable.
+fn script_extended_rate(hid: &ScriptedHid, d: u8, index: u8, wired: u8, wireless: u8) {
+    let list = if d == DIRECT { 0x0F } else { 0x7F };
+    hid.on_output(
+        &[0x11, d, index, 0x1B],
+        vec![hidpp(d, index, 0x1B, &[0, list])],
+    );
+    for (connection, code) in [(0, wired), (1, wireless)] {
+        let request = [0x11, d, index, 0x2B, connection];
+        hid.on_output(&request, vec![hidpp(d, index, 0x2B, &[code])]);
+    }
+}
+
 #[test]
-fn hidpp_8061_only_is_a_clue_not_a_rate() {
+fn hidpp_8061_is_read_for_the_connection_in_use() {
+    let t = logitech_target();
+    let features = [0x0001, 0x0005, 0x8061, 0x8100];
+    for (d, hz, highest) in [(DIRECT, 1000, 1000), (1, 4000, 8000)] {
+        for (mode, onboard) in [(1, Some(true)), (2, Some(false)), (0, None)] {
+            let hid = fake(&t);
+            script_extended_rate(&hid, d, 3, 3, 5);
+            hid.on_output(&[0x11, d, 4, 0x2B], vec![hidpp(d, 4, 0x2B, &[mode])]);
+            script_device(&hid, d, MOUSE, &features, 1);
+            script_empty(&hid, &ALL_INDEXES);
+
+            let results = run(&t, &hid);
+
+            assert_eq!(results[0].outcome, ProbeOutcome::Rate { hz });
+            assert!(results[0].app_has_code && !results[0].tested_on_hardware);
+            let summary = summary(&results[0]);
+            assert_eq!(summary.supported_rates.last(), Some(&highest));
+            assert_eq!(summary.onboard_profile, onboard);
+            // Neither the rate (function 3) nor the profile mode (function 1) was set.
+            for request in sent(&hid) {
+                assert_ne!(request[2..4], [3, 0x3B]);
+                assert_ne!(request[2..4], [4, 0x1B]);
+            }
+        }
+    }
+}
+
+#[test]
+fn hidpp_8061_without_a_usable_rate_is_unexpected() {
     let t = logitech_target();
     let hid = fake(&t);
-    let features = [0x0001, 0x0005, 0x8061];
-    script_wired(&hid, &features, 1);
+    script_extended_rate(&hid, DIRECT, 3, 7, 7);
+    script_wired(&hid, &[0x0001, 0x0005, 0x8061], 1);
 
     let results = run(&t, &hid);
 
-    assert_eq!(
-        note(&results[0]),
-        "has the newer report-rate feature 0x8061"
-    );
-    assert_eq!(summary(&results[0]).features, features);
-    assert!(
-        hid.sent().iter().all(|r| r[2] != 3),
-        "0x8061 itself was asked"
-    );
+    assert_eq!(results[0].outcome, ProbeOutcome::Unexpected);
+    assert!(!results[0].app_has_code);
 }
 
 #[test]

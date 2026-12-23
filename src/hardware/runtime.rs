@@ -346,16 +346,18 @@ pub struct PreferredBackendSelection {
 
 /// Selects and constructs the preferred mouse backend from fresh USB enumeration + activity state.
 /// Never constructs a backend for unknown Pulsar PIDs (emits `pulsar_usb_detected` with `supported: false`).
-pub fn select_preferred_mouse_backend<FRazer, FPulsar, FDiag>(
+pub fn select_preferred_mouse_backend<FRazer, FPulsar, FLogitech, FDiag>(
     devices: &[UsbDeviceSummary],
     tracker: Arc<Mutex<MouseActivityTracker>>,
     mut create_razer: FRazer,
     mut create_pulsar: FPulsar,
+    mut create_logitech: FLogitech,
     mut on_diagnostic: FDiag,
 ) -> Result<PreferredBackendSelection, BackendError>
 where
     FRazer: FnMut(Option<u16>, Option<String>) -> Result<Box<dyn MouseBackend>, BackendError>,
     FPulsar: FnMut(u16, Option<String>, bool) -> Result<Box<dyn MouseBackend>, BackendError>,
+    FLogitech: FnMut(u16) -> Result<Box<dyn MouseBackend>, BackendError>,
     FDiag: FnMut(&str, serde_json::Map<String, serde_json::Value>),
 {
     let discovery = DiscoverySummary::classify(devices);
@@ -380,7 +382,7 @@ where
         .and_then(|mut t| t.choose_preferred_mouse(&discovery))
         .ok_or_else(|| {
             BackendError::NotFound(
-                "No supported Razer or Pulsar polling-rate mouse found".to_string(),
+                "No supported Razer, Pulsar or Logitech polling-rate mouse found".to_string(),
             )
         })?;
 
@@ -399,6 +401,7 @@ where
                 allow_writes,
             )?
         }
+        MouseBackendKind::Logitech => create_logitech(selected.product_id)?,
     };
 
     let backend: Box<dyn MouseBackend> = Box::new(PresentationAwareBackend::new(

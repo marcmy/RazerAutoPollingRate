@@ -469,6 +469,8 @@ fn report_never_contains_planted_private_values() {
         name: Some(planted.clone()),
         features: vec![0x8060],
         features_complete: true,
+        supported_rates: Vec::new(),
+        onboard_profile: None,
     });
     let probes = [
         logitech,
@@ -727,6 +729,8 @@ fn hostile_names_stay_inside_the_report() {
         name: Some(hostile.to_string()),
         features: vec![],
         features_complete: false,
+        supported_rates: Vec::new(),
+        onboard_profile: None,
     });
     let report = report(&request, &probes);
     let markdown = report.to_markdown();
@@ -782,6 +786,8 @@ fn report_holds_the_facts() {
         name: Some("Inner name".to_string()),
         features: vec![0x0001, 0x8061],
         features_complete: false,
+        supported_rates: Vec::new(),
+        onboard_profile: None,
     });
     logitech.tested_on_hardware = true;
     logitech.app_has_code = true;
@@ -875,6 +881,8 @@ fn size_limit_holds_without_any_replies_to_drop() {
         name: Some(long.clone()),
         features: (0..5_000).collect(),
         features_complete: true,
+        supported_rates: Vec::new(),
+        onboard_profile: None,
     });
     let mut probes = vec![silent; 300];
     probes.push(probe(Protocol::LogitechHidpp, failed(&long), vec![]));

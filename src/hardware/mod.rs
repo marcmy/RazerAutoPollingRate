@@ -1,7 +1,9 @@
 pub mod activity;
 pub mod devices;
 pub mod discovery;
+pub mod hidpp;
 pub mod idle;
+pub mod logitech_backend;
 pub mod presentation;
 pub mod pulsar_backend;
 pub mod pulsar_battery;

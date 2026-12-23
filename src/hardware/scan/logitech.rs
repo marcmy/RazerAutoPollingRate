@@ -7,6 +7,11 @@
 
 use std::time::{Duration, Instant};
 
+use crate::hardware::hidpp::{
+    extended_rate, extended_rate_list, CONNECTION_WIRED, CONNECTION_WIRELESS, DEVICE_NAME,
+    EXTENDED_REPORT_RATE, MODE_HOST, MODE_ONBOARD, ONBOARD_PROFILES, ROOT,
+};
+
 use super::wire::{GuardedIo, ScanIoError};
 use super::{HidppSummary, ProbeOutcome, ProbeResult, Protocol, ScanCollection, ScanTarget};
 
@@ -16,11 +21,8 @@ const REPORT_LEN: u16 = 20;
 const DIRECT_INDEXES: [u8; 2] = [0xFF, 0x00];
 const RECEIVER_SLOTS: std::ops::RangeInclusive<u8> = 1..=6;
 
-const ROOT: u16 = 0x0000;
 const FEATURE_LIST: u16 = 0x0001;
-const DEVICE_NAME: u16 = 0x0005;
 const REPORT_RATE: u16 = 0x8060;
-const NEWER_REPORT_RATE: u16 = 0x8061;
 
 /// A live device sends this back.
 const PING: u8 = 0x5A;
@@ -133,6 +135,7 @@ fn sweep(
             col,
             index,
             list_limit,
+            learned_extended_rate: false,
             replies: Vec::new(),
         };
         match device.read()? {
@@ -165,6 +168,8 @@ struct Device<'d, 'a> {
     col: &'d ScanCollection,
     index: u8,
     list_limit: Duration,
+    /// The rate was read with `EXTENDED_REPORT_RATE`.
+    learned_extended_rate: bool,
     /// Payloads in the order they were asked for, repeats included: they do not say what they
     /// answer, so the order is what explains them. There are never more than a few.
     replies: Vec<Vec<u8>>,
@@ -177,6 +182,8 @@ impl Device<'_, '_> {
             name: None,
             features: Vec::new(),
             features_complete: false,
+            supported_rates: Vec::new(),
+            onboard_profile: None,
         };
         match optional(self.device_type())?.flatten() {
             Some(TYPE_MOUSE | TYPE_TRACKBALL) => {}
@@ -192,7 +199,7 @@ impl Device<'_, '_> {
                 return Ok(Found::NotConfirmed(self.finish(outcome, summary)));
             }
         }
-        let outcome = match self.rate() {
+        let outcome = match self.rate(&mut summary.supported_rates) {
             Ok(outcome) => outcome,
             // It is there: it has just said that it is a mouse.
             Err(ScanIoError::NoReply) => ProbeOutcome::Answered {
@@ -205,7 +212,14 @@ impl Device<'_, '_> {
         // Neither of these may lose the rate.
         summary.name = self.name()?;
         (summary.features, summary.features_complete) = self.features()?;
-        Ok(Found::Mouse(self.finish(outcome, summary)))
+        if summary.features.contains(&ONBOARD_PROFILES) {
+            summary.onboard_profile = optional(self.onboard_profile())?.flatten();
+        }
+        // The app drives the newer rate feature only.
+        let app_has_code = self.learned_extended_rate;
+        let mut mouse = self.finish(outcome, summary);
+        mouse.app_has_code = app_has_code;
+        Ok(Found::Mouse(mouse))
     }
 
     fn finish(&mut self, outcome: ProbeOutcome, summary: HidppSummary) -> ProbeResult {
@@ -238,24 +252,65 @@ impl Device<'_, '_> {
         Ok(Some(payload[0]))
     }
 
-    fn rate(&mut self) -> Result<ProbeOutcome, ScanIoError> {
+    /// Also fills `supported` when the device lists its rates.
+    fn rate(&mut self, supported: &mut Vec<u32>) -> Result<ProbeOutcome, ScanIoError> {
         if self.look_up(REPORT_RATE)? == 0 {
-            let note = match self.look_up(NEWER_REPORT_RATE)? {
-                0 => "no report-rate feature was found",
-                1..=0x7F => "has the newer report-rate feature 0x8061",
-                _ => return Ok(ProbeOutcome::Unexpected),
+            return match self.look_up(EXTENDED_REPORT_RATE)? {
+                0 => Ok(ProbeOutcome::Answered {
+                    note: "no report-rate feature was found".to_string(),
+                }),
+                1..=0x7F => self.extended_rate(supported),
+                _ => Ok(ProbeOutcome::Unexpected),
             };
-            return Ok(ProbeOutcome::Answered {
-                note: note.to_string(),
-            });
         }
         let payload = self.ask(REPORT_RATE, 1, 0)?;
         self.replies.push(payload.to_vec());
+        if let Some(list) = optional(self.ask(REPORT_RATE, 0, 0))? {
+            self.replies.push(list.to_vec());
+            // Bit 0 stands for 1 ms, bit 1 for 2 ms and so on.
+            let intervals = [8u8, 4, 2, 1].into_iter();
+            let offered = intervals.filter(|ms| list[0] & (1 << (ms - 1)) != 0);
+            *supported = offered.map(|ms| 1000 / u32::from(ms)).collect();
+        }
         Ok(match payload[0] {
             ms @ (1 | 2 | 4 | 8) => ProbeOutcome::Rate {
                 hz: 1000 / u32::from(ms),
             },
             _ => ProbeOutcome::Unexpected,
+        })
+    }
+
+    fn extended_rate(&mut self, supported: &mut Vec<u32>) -> Result<ProbeOutcome, ScanIoError> {
+        let connection = if DIRECT_INDEXES.contains(&self.index) {
+            CONNECTION_WIRED
+        } else {
+            CONNECTION_WIRELESS
+        };
+        let payload = self.ask(EXTENDED_REPORT_RATE, 2, connection)?;
+        self.replies.push(payload.to_vec());
+        if let Some(list) = optional(self.ask(EXTENDED_REPORT_RATE, 1, 0))? {
+            self.replies.push(list.to_vec());
+            *supported = extended_rate_list(&list);
+        }
+        Ok(match extended_rate(payload[0]) {
+            Some(hz) => {
+                self.learned_extended_rate = true;
+                ProbeOutcome::Rate { hz }
+            }
+            None => ProbeOutcome::Unexpected,
+        })
+    }
+
+    fn onboard_profile(&mut self) -> Result<Option<bool>, ScanIoError> {
+        if self.look_up(ONBOARD_PROFILES)? == 0 {
+            return Ok(None);
+        }
+        let payload = self.ask(ONBOARD_PROFILES, 2, 0)?;
+        self.replies.push(payload.to_vec());
+        Ok(match payload[0] {
+            MODE_ONBOARD => Some(true),
+            MODE_HOST => Some(false),
+            _ => None,
         })
     }
 
