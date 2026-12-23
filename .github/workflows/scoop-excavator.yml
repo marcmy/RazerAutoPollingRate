@@ -2,6 +2,9 @@ name: Scoop Bucket Excavator
 
 on:
   workflow_call:
+    secrets:
+      SCOOP_BUCKET_TOKEN:
+        required: true
   workflow_dispatch:
 
 permissions:

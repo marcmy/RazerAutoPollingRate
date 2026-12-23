@@ -500,3 +500,7 @@ jobs:
     permissions:
       actions: read
     uses: ./.github/workflows/scoop-excavator.yml
+    secrets:
+      # Lives in the scoop-bucket environment. Unless it is named here, the called job gets an
+      # empty value and skips the trigger without failing.
+      SCOOP_BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
