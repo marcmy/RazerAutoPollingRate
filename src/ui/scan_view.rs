@@ -9,7 +9,7 @@ use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Scroll
 
 use crate::app::scan_session::{PostWorker, ScanRunner};
 use crate::app::state::RuntimeStatus;
-use crate::hardware::devices::classify_known_mouse;
+use crate::hardware::devices::{classify_known_mouse, is_logitech_receiver};
 use crate::hardware::scan::issue::issue_link;
 use crate::hardware::scan::layout::{list_scan_targets, same_device_path};
 use crate::hardware::scan::report::{clean_text, ScanReport};
@@ -442,7 +442,9 @@ impl ScanView {
 }
 
 fn is_supported(target: &ScanTarget) -> bool {
+    // Which mouse is behind a Logitech receiver is not known before the scan.
     classify_known_mouse(target.vendor_id, target.product_id, None).is_some()
+        && !is_logitech_receiver(target.vendor_id, target.product_id)
 }
 
 fn describe(target: &ScanTarget) -> String {

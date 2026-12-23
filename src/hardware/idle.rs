@@ -29,7 +29,8 @@ pub struct IdleDecision {
     pub eligible: bool,
 }
 
-/// Sleep-preservation policy for the validated wireless Pulsar X2 CrazyLight (`3710:5406`).
+/// Sleep-preservation policy for the validated wireless Pulsar X2 CrazyLight (`3710:5406`) and,
+/// for its idle pause only, the Logitech receiver.
 /// Stops all HID/USB configuration and battery queries after 10 seconds without real mouse input
 /// once rate & Turbo state are verified, avoids redundant rate/Turbo reads while active, and
 /// skips RF re-verification after short idle pauses (< 10 minutes) when nothing changed.
@@ -88,13 +89,14 @@ impl MouseIdlePolicy {
     }
 
     pub fn decide(&mut self, input: &IdleCheckInput<'_>) -> IdleDecision {
-        let eligible = input
+        let is_crazylight = input.mouse.is_some_and(|m| {
+            m.backend == MouseBackendKind::Pulsar
+                && is_wireless_crazylight(m.vendor_id, m.product_id)
+        });
+        let is_logitech = input
             .mouse
-            .map(|m| {
-                m.backend == MouseBackendKind::Pulsar
-                    && is_wireless_crazylight(m.vendor_id, m.product_id)
-            })
-            .unwrap_or(false);
+            .is_some_and(|m| m.backend == MouseBackendKind::Logitech);
+        let eligible = is_crazylight || is_logitech;
 
         let signature = serde_json::json!([
             input.mouse.map(|m| m.backend.as_str()),
@@ -138,7 +140,9 @@ impl MouseIdlePolicy {
                     input.now_ms.saturating_sub(paused_at) < self.reverify_after_idle_ms
                 })
                 .unwrap_or(false);
-        let skip_verification = trusted && !pause && (!self.paused || short_idle_resume);
+        // G HUB can change a Logitech mouse's rate at any time, so that one is checked while in use.
+        let skip_verification =
+            is_crazylight && trusted && !pause && (!self.paused || short_idle_resume);
         if !pause {
             self.paused_at_ms = None;
         }

@@ -127,6 +127,11 @@ pub struct HidppSummary {
     pub features: Vec<u16>,
     /// `features` holds every feature the device said it has.
     pub features_complete: bool,
+    /// In Hz, for the connection in use. Empty when the device did not say.
+    pub supported_rates: Vec<u32>,
+    /// Whether it follows a profile in its own memory, which can block rate changes. `None` when
+    /// it did not say.
+    pub onboard_profile: Option<bool>,
 }
 
 /// What one protocol said on one collection. `replies` are raw and must be redacted before they

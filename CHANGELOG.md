@@ -4,6 +4,8 @@
 
 ### Added
 
+- Added experimental polling-rate switching for the Logitech PRO X3 SUPERSTRIKE through its wireless receiver, with an opt-in setting that switches off its onboard profile when that blocks a rate change.
+- **Scan my mouse** now reads the current rate, the supported rates and the onboard-profile setting of newer Logitech mice.
 - Added **Scan my mouse** in Settings > Diagnostics, for mice the app doesn't support yet. It describes a mouse of any brand without changing its settings, shows the full report for review, and opens a filled-in GitHub issue.
 - Added CrazyLight battery percentage below the polling rate in the tray icon, plus battery and charging status in the tooltip and Settings. Battery reads are refreshed once a minute and unavailable readings do not interrupt automatic rate switching.
 - Added read-only wired CrazyLight detection for USB IDs `3710:3414` and `3710:3524`, so plugging in the charging cable no longer appears disconnected. The wired connection shows its reported rate; wireless polling-rate and Turbo automation resume after unplugging the cable.

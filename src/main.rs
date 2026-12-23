@@ -64,11 +64,12 @@ fn main() {
             Ok(devices) => {
                 let summary = DiscoverySummary::classify(&devices);
                 println!(
-                    "USB/HID smoke OK: {} total devices ({} Razer, {} CrazyLight, {} unknown Pulsar)",
+                    "USB/HID smoke OK: {} total devices ({} Razer, {} CrazyLight, {} unknown Pulsar, {} Logitech receiver)",
                     devices.len(),
                     summary.supported_razer.len(),
                     summary.known_crazylight.len(),
-                    summary.unknown_pulsar.len()
+                    summary.unknown_pulsar.len(),
+                    summary.logitech_receivers.len()
                 );
                 for dev in &summary.supported_razer {
                     println!("  Razer: {:04x}:{:04x}", dev.vendor_id, dev.product_id);

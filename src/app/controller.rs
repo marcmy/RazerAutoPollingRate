@@ -29,9 +29,10 @@ use crate::games::libraries::{
 use crate::hardware::activity::MouseActivityTracker;
 use crate::hardware::devices::{
     known_mouse_connection, known_mouse_display_name, ConnectionKind, MouseIdentity,
-    CRAZYLIGHT_WIRELESS_PID,
+    CRAZYLIGHT_WIRELESS_PID, LOGITECH_SUPERSTRIKE_RECEIVER_PID,
 };
 use crate::hardware::idle::{IdleCheckInput, MouseIdlePolicy};
+use crate::hardware::logitech_backend::{LogitechBackend, LogitechCache};
 use crate::hardware::pulsar_backend::{CrazyLightDiscoveryCache, PulsarCrazyLightBackend};
 use crate::hardware::raw_input::{RawMouseEvent, RawMouseFilter};
 use crate::hardware::razer_backend::{NusbRazerUsbProvider, RazerBackend};
@@ -251,6 +252,14 @@ fn foreground_key(proc_info: Option<&ProcessInfo>) -> String {
         ),
         None => String::new(),
     }
+}
+
+/// Its agent is the part that controls the mouse. The updater service always runs.
+fn is_g_hub_running() -> bool {
+    get_running_processes().is_ok_and(|processes| {
+        let mut names = processes.iter().map(ProcessInfo::normalized_name);
+        names.any(|name| name.starts_with("lghub_agent"))
+    })
 }
 
 fn epoch_ms() -> i64 {
@@ -557,6 +566,7 @@ struct BackendEngine {
     diagnostic_logger: DiagnosticLogger,
     activity_tracker: Arc<Mutex<MouseActivityTracker>>,
     crazylight_cache: Arc<CrazyLightDiscoveryCache>,
+    logitech_cache: Arc<LogitechCache>,
     idle_policy: MouseIdlePolicy,
     telemetry_reader: MouseTelemetryReader,
     check_guard: CheckGuard,
@@ -656,6 +666,7 @@ impl BackendEngine {
             foreground_settle_deadline: None,
             activity_tracker,
             crazylight_cache: Arc::new(CrazyLightDiscoveryCache::new()),
+            logitech_cache: Arc::default(),
             idle_policy: MouseIdlePolicy::new(0),
             telemetry_reader,
             check_guard: CheckGuard::new(),
@@ -1253,6 +1264,9 @@ impl BackendEngine {
         let hid_platform = crate::hardware::win_hid::native_hid_platform();
         static USB_PROVIDER: NusbRazerUsbProvider = NusbRazerUsbProvider;
         let cl_cache = Arc::clone(&self.crazylight_cache);
+        let logitech_cache = Arc::clone(&self.logitech_cache);
+        let logitech_logger = self.shared.error_logger.clone();
+        let override_onboard_profile = self.settings.override_onboard_profile;
         let err_logger_clone = self.shared.error_logger.clone();
         type DiagEvent = (String, Map<String, Value>);
         let mut diag_events: Vec<DiagEvent> = Vec::new();
@@ -1284,6 +1298,14 @@ impl BackendEngine {
                 )?
                 .with_logger(move |msg, is_err| err_logger.log(msg, is_err));
                 Ok(Box::new(pulsar))
+            },
+            |product_id| {
+                let cache = Arc::clone(&logitech_cache);
+                let err_logger = logitech_logger.clone();
+                let logitech = LogitechBackend::new(hid_platform, cache, product_id)
+                    .overriding_onboard_profile(override_onboard_profile, is_g_hub_running)
+                    .with_logger(move |msg| err_logger.log(msg, false));
+                Ok(Box::new(logitech))
             },
             |event, details| {
                 diag_events.push((event.to_string(), details));
@@ -1930,6 +1952,21 @@ impl BackendEngine {
         self.sync_shared_wake_flags();
     }
 
+    /// Gives a Logitech mouse its onboard profile back if the app switched it off.
+    fn restore_onboard_profile(&mut self) {
+        let hid = crate::hardware::win_hid::native_hid_platform();
+        let logger = self.shared.error_logger.clone();
+        let cache = Arc::clone(&self.logitech_cache);
+        let result = LogitechBackend::new(hid, cache, LOGITECH_SUPERSTRIKE_RECEIVER_PID)
+            .overriding_onboard_profile(false, is_g_hub_running)
+            .with_logger(move |msg| logger.log(msg, false))
+            .restore_onboard_profile();
+        if let Err(error) = result {
+            let message = format!("Could not switch the mouse's onboard profile back on: {error}");
+            self.shared.error_logger.log(&message, true);
+        }
+    }
+
     fn handle_save_settings(&mut self, revision: u64, payload: SettingsSavePayload) {
         let mut settings = payload.settings.clone();
         if settings.inactive_polling_rate > 1000
@@ -2005,6 +2042,12 @@ impl BackendEngine {
 
         let batt_polling_changed =
             settings.background_battery_polling != self.settings.background_battery_polling;
+        if settings.override_onboard_profile != self.settings.override_onboard_profile {
+            self.idle_policy.reset();
+            if !settings.override_onboard_profile {
+                self.restore_onboard_profile();
+            }
+        }
         self.settings = settings.clone();
         self.cached_config = None;
         self.force_usb_refresh = true;
@@ -2813,6 +2856,9 @@ impl BackendEngine {
                     WorkerCommand::ToggleDetection(enabled) => {
                         self.detection_enabled = enabled;
                         self.force_usb_refresh = true;
+                        if !enabled {
+                            self.restore_onboard_profile();
+                        }
                         need_check = true;
                     }
                     WorkerCommand::SettingsWindowOpen(open) => {
@@ -2882,6 +2928,7 @@ impl BackendEngine {
             self.detection_enabled = false;
             self.check_polling_rate(false);
         }
+        self.restore_onboard_profile();
         close_all_native_hid_output_handles();
         self.diagnostic_logger
             .stop(Timestamp::now(), "app quitting");

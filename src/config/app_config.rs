@@ -50,6 +50,9 @@ pub struct AppSettings {
     pub automatic_update_checks: bool,
     #[serde(default = "default_true")]
     pub background_battery_polling: bool,
+    /// Lets the app switch off the onboard profile of a Logitech mouse that refuses a rate.
+    #[serde(default)]
+    pub override_onboard_profile: bool,
     pub diagnostic_logging: bool,
     pub verbose_diagnostic_logging: bool,
     pub polling_check_interval_ms: u64,
@@ -65,6 +68,7 @@ impl Default for AppSettings {
             autostart: true,
             automatic_update_checks: true,
             background_battery_polling: true,
+            override_onboard_profile: false,
             diagnostic_logging: false,
             verbose_diagnostic_logging: false,
             polling_check_interval_ms: DEFAULT_POLLING_CHECK_INTERVAL_MS,
@@ -208,6 +212,10 @@ pub fn parse_app_config(content: &str) -> AppConfig {
         settings_map.and_then(|m| m.get("background_battery_polling")),
         defaults.background_battery_polling,
     );
+    let override_onboard_profile = parse_bool(
+        settings_map.and_then(|m| m.get("override_onboard_profile")),
+        defaults.override_onboard_profile,
+    );
     let diagnostic_logging = parse_bool(
         settings_map.and_then(|m| m.get("diagnostic_logging")),
         defaults.diagnostic_logging,
@@ -229,6 +237,7 @@ pub fn parse_app_config(content: &str) -> AppConfig {
         autostart,
         automatic_update_checks,
         background_battery_polling,
+        override_onboard_profile,
         diagnostic_logging,
         verbose_diagnostic_logging,
         polling_check_interval_ms,
@@ -283,6 +292,10 @@ pub fn serialize_app_config(
     lines.push(format!(
         "background_battery_polling={}",
         settings.background_battery_polling
+    ));
+    lines.push(format!(
+        "override_onboard_profile={}",
+        settings.override_onboard_profile
     ));
     lines.push(format!(
         "diagnostic_logging={}",

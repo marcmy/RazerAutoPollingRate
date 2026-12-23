@@ -4,13 +4,19 @@
 //! a fixed allowlist of known read commands before any handle is opened. Anything else is refused.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
-use crate::hardware::devices::{is_known_crazylight, CRAZYLIGHT_VENDOR_ID, RAZER_VENDOR_ID};
+use crate::hardware::devices::{
+    is_known_crazylight, CRAZYLIGHT_VENDOR_ID, LOGITECH_VENDOR_ID, RAZER_VENDOR_ID,
+};
+use crate::hardware::hidpp::{
+    self, parse_reply as hidpp_reply, EXTENDED_REPORT_RATE, LONG_LEN as HIDPP_LONG_LEN,
+    LONG_REPORT as HIDPP_LONG, ONBOARD_PROFILES, ROOT as HIDPP_ROOT,
+};
 use crate::hardware::pulsar_protocol::{
     build_command_packet, build_memory_read_packet, CMD_GET_ACTIVE_PROFILE, POLLING_RATE_ADDRESS,
 };
@@ -19,19 +25,13 @@ use crate::hardware::win_hid::{HidError, HidInputHandle, HidPlatform};
 
 use super::{ScanCollection, ScanTarget};
 
-const LOGITECH_VENDOR_ID: u16 = 0x046D;
-
 /// At most this many sends per output request.
 const MAX_TRIES: usize = 3;
 const WRITE_TIMEOUT_MS: u32 = 500;
 /// One read waits this long at most, so a cancel is noticed quickly.
 const READ_SLICE: Duration = Duration::from_millis(10);
 
-const HIDPP_LONG: u8 = 0x11;
-const HIDPP_SHORT: u8 = 0x10;
-const HIDPP_LONG_LEN: usize = 20;
 const HIDPP_TIMEOUT: Duration = Duration::from_millis(500);
-const HIDPP_ROOT: u16 = 0x0000;
 const HIDPP_GET_FEATURE: u8 = 0;
 
 /// Stops a scan from another thread.
@@ -119,24 +119,11 @@ fn hidpp_parameters(feature_id: u16, function: u8) -> Option<[bool; 3]> {
         (0x0005, 1) => Some([true, false, false]),
         // Report rate: supported list, current. Function 2 sets it.
         (0x8060, 0 | 1) => Some([false; 3]),
-        _ => None,
-    }
-}
-
-/// The reply's 16-byte payload, or the error code the mouse sent instead. `None` when the report
-/// does not answer `request`.
-fn hidpp_reply(request: &[u8; HIDPP_LONG_LEN], reply: &[u8]) -> Option<Result<[u8; 16], u8>> {
-    let [_, device_index, feature_index, function, ..] = *request;
-    match *reply {
-        [HIDPP_LONG, d, i, f, ..] if [d, i, f] == [device_index, feature_index, function] => {
-            let payload = reply.get(4..HIDPP_LONG_LEN)?;
-            payload.try_into().ok().map(Ok)
-        }
-        [HIDPP_LONG | HIDPP_SHORT, d, 0xFF | 0x8F, i, f, code, ..]
-            if [d, i, f] == [device_index, feature_index, function] =>
-        {
-            Some(Err(code))
-        }
+        // Newer report rate: supported list, current on a connection. Function 3 sets it.
+        (EXTENDED_REPORT_RATE, 1) => Some([false; 3]),
+        (EXTENDED_REPORT_RATE, 2) => Some([true, false, false]),
+        // Onboard profiles: whether the mouse uses them. Function 1 sets that, others write.
+        (ONBOARD_PROFILES, 2) => Some([false; 3]),
         _ => None,
     }
 }
@@ -360,13 +347,10 @@ impl<'a> GuardedIo<'a> {
         }
     }
 
-    /// The next of 1..=15, never the same twice in a row. The count is shared by the whole
-    /// process, so a new scan does not believe a late reply to the one before it. 0 marks
-    /// notifications.
+    /// The next of 1..=15, never the same twice in a row.
     fn next_software_id(&mut self) -> u8 {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
         loop {
-            let id = (NEXT.fetch_add(1, Ordering::Relaxed) % 15) as u8 + 1;
+            let id = hidpp::next_software_id();
             if id != self.last_software_id {
                 self.last_software_id = id;
                 return id;

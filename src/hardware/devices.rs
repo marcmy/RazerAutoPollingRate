@@ -1,6 +1,12 @@
 use serde::{Deserialize, Serialize};
 
 pub const RAZER_VENDOR_ID: u16 = 0x1532;
+pub const LOGITECH_VENDOR_ID: u16 = 0x046D;
+/// The receiver of the PRO X3 SUPERSTRIKE. Other Logitech mice can come with the same one, so this
+/// ID alone does not say that the mouse is supported.
+pub const LOGITECH_SUPERSTRIKE_RECEIVER_PID: u16 = 0xC54F;
+pub const LOGITECH_SUPERSTRIKE_NAME: &str = "Logitech PRO X3 SUPERSTRIKE";
+pub const LOGITECH_RECEIVER_NAME: &str = "Logitech wireless receiver";
 pub const CRAZYLIGHT_VENDOR_ID: u16 = 0x3710;
 pub const CRAZYLIGHT_WIRELESS_PID: u16 = 0x5406;
 pub const CRAZYLIGHT_WIRED_1K_PID: u16 = 0x3414;
@@ -179,11 +185,16 @@ pub fn is_wireless_crazylight(vendor_id: u16, product_id: u16) -> bool {
     vendor_id == CRAZYLIGHT_VENDOR_ID && product_id == CRAZYLIGHT_WIRELESS_PID
 }
 
+pub fn is_logitech_receiver(vendor_id: u16, product_id: u16) -> bool {
+    vendor_id == LOGITECH_VENDOR_ID && product_id == LOGITECH_SUPERSTRIKE_RECEIVER_PID
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MouseBackendKind {
     Razer,
     Pulsar,
+    Logitech,
 }
 
 impl MouseBackendKind {
@@ -191,6 +202,7 @@ impl MouseBackendKind {
         match self {
             Self::Razer => "razer",
             Self::Pulsar => "pulsar",
+            Self::Logitech => "logitech",
         }
     }
 }
@@ -249,6 +261,14 @@ pub fn classify_known_mouse(
             serial_number,
         });
     }
+    if is_logitech_receiver(vendor_id, product_id) {
+        return Some(MouseIdentity {
+            backend: MouseBackendKind::Logitech,
+            vendor_id,
+            product_id,
+            serial_number,
+        });
+    }
     None
 }
 
@@ -256,6 +276,8 @@ pub fn known_mouse_display_name(identity: &MouseIdentity) -> Option<&'static str
     match identity.backend {
         MouseBackendKind::Razer => razer_device_spec(identity.product_id).map(|s| s.name),
         MouseBackendKind::Pulsar => pulsar_device_spec(identity.product_id).map(|s| s.name),
+        // Only the mouse itself can say which one it is.
+        MouseBackendKind::Logitech => Some(LOGITECH_RECEIVER_NAME),
     }
 }
 
@@ -263,5 +285,6 @@ pub fn known_mouse_connection(identity: &MouseIdentity) -> Option<ConnectionKind
     match identity.backend {
         MouseBackendKind::Razer => None,
         MouseBackendKind::Pulsar => pulsar_device_spec(identity.product_id).map(|s| s.connection),
+        MouseBackendKind::Logitech => Some(ConnectionKind::Wireless),
     }
 }

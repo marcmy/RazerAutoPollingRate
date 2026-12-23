@@ -24,6 +24,7 @@ use crate::config::rules::{
 use crate::games::activity::GameActivityState;
 use crate::games::icons::get_executable_icon_rgba;
 use crate::games::libraries::{get_friendly_game_name_from_executable, win32_dirname, GameLibrary};
+use crate::hardware::devices::LOGITECH_VENDOR_ID;
 use crate::hardware::presentation::MouseStatusNormalizer;
 use crate::platform::dialogs::{
     browse_executable_dialog, browse_folder_dialog, open_in_explorer, open_in_notepad,
@@ -1287,6 +1288,43 @@ impl SettingsWindowContent {
                     }
                 });
             });
+
+            // Row 6: only for the mouse it is about, or to switch it off again
+            if self.settings.override_onboard_profile
+                || self.runtime.detected_vendor_id == Some(LOGITECH_VENDOR_ID)
+            {
+                ui.add_space(12.0);
+                card_frame().show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(full_inner_w);
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui.label(
+                            RichText::new("Logitech onboard profile")
+                                .strong()
+                                .size(13.5)
+                                .color(palette.text_primary),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "The mouse refuses other polling rates while it uses the profile in its own memory, which it does whenever G HUB is closed. With this on, the app switches that profile off while another rate is needed, then back on. Button and click settings from the profile may not apply in the meantime.",
+                            )
+                            .size(12.0)
+                            .color(palette.text_muted),
+                        );
+                        ui.add_space(4.0);
+                        if razer_checkbox(
+                            ui,
+                            palette,
+                            &mut self.settings.override_onboard_profile,
+                            "Switch off the onboard profile when needed",
+                        )
+                        .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+                });
+            }
         });
 
         if changed_auto_detect {

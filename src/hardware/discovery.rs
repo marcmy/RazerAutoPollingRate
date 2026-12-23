@@ -1,6 +1,6 @@
 use crate::hardware::devices::{
-    is_known_crazylight, is_wired_crazylight, razer_device_spec, MouseBackendKind, MouseIdentity,
-    CRAZYLIGHT_VENDOR_ID, RAZER_VENDOR_ID,
+    is_known_crazylight, is_logitech_receiver, is_wired_crazylight, razer_device_spec,
+    MouseBackendKind, MouseIdentity, CRAZYLIGHT_VENDOR_ID, RAZER_VENDOR_ID,
 };
 use crate::hardware::win_usb_enum::UsbDeviceSummary;
 
@@ -9,6 +9,7 @@ pub struct DiscoverySummary {
     pub supported_razer: Vec<UsbDeviceSummary>,
     pub known_crazylight: Vec<UsbDeviceSummary>,
     pub unknown_pulsar: Vec<UsbDeviceSummary>,
+    pub logitech_receivers: Vec<UsbDeviceSummary>,
 }
 
 impl DiscoverySummary {
@@ -21,6 +22,8 @@ impl DiscoverySummary {
                 summary.known_crazylight.push(dev.clone());
             } else if dev.vendor_id == CRAZYLIGHT_VENDOR_ID {
                 summary.unknown_pulsar.push(dev.clone());
+            } else if is_logitech_receiver(dev.vendor_id, dev.product_id) {
+                summary.logitech_receivers.push(dev.clone());
             }
         }
         summary
@@ -31,6 +34,8 @@ impl DiscoverySummary {
             Some(MouseBackendKind::Razer)
         } else if !self.known_crazylight.is_empty() {
             Some(MouseBackendKind::Pulsar)
+        } else if !self.logitech_receivers.is_empty() {
+            Some(MouseBackendKind::Logitech)
         } else {
             None
         }
@@ -38,7 +43,8 @@ impl DiscoverySummary {
 
     /// Fallback preference when no user input activity has selected a mouse yet:
     /// 1. Razer over Pulsar
-    /// 2. Within Pulsar, wired (`0x3414`/`0x3524`) ahead of wireless (`0x5406`)
+    /// 2. Pulsar over Logitech, whose receiver may belong to a mouse that isn't supported
+    /// 3. Within Pulsar, wired (`0x3414`/`0x3524`) ahead of wireless (`0x5406`)
     pub fn fallback_mouse(&self) -> Option<MouseIdentity> {
         if let Some(razer) = self.supported_razer.first() {
             return Some(MouseIdentity {
@@ -60,8 +66,17 @@ impl DiscoverySummary {
                 serial_number: wired.serial_number.clone(),
             });
         }
-        self.known_crazylight.first().map(|d| MouseIdentity {
-            backend: MouseBackendKind::Pulsar,
+        let pulsar = self
+            .known_crazylight
+            .first()
+            .map(|d| (MouseBackendKind::Pulsar, d));
+        let logitech = || {
+            self.logitech_receivers
+                .first()
+                .map(|d| (MouseBackendKind::Logitech, d))
+        };
+        pulsar.or_else(logitech).map(|(backend, d)| MouseIdentity {
+            backend,
             vendor_id: d.vendor_id,
             product_id: d.product_id,
             serial_number: d.serial_number.clone(),
@@ -86,30 +101,30 @@ impl DiscoverySummary {
                 serial_number: d.serial_number.clone(),
             });
         }
+        for d in &self.logitech_receivers {
+            out.push(MouseIdentity {
+                backend: MouseBackendKind::Logitech,
+                vendor_id: d.vendor_id,
+                product_id: d.product_id,
+                serial_number: d.serial_number.clone(),
+            });
+        }
         out
     }
 
     /// Stable connection token built purely from enumerated VID/PID pairs (sorted JSON array),
     /// matching `runtime.js` without opening any native device handles.
     pub fn connection_token(&self, selected: &MouseIdentity) -> Option<String> {
-        let mut matching: Vec<[u16; 2]> = match selected.backend {
-            MouseBackendKind::Razer => self
-                .supported_razer
-                .iter()
-                .filter(|d| {
-                    d.vendor_id == selected.vendor_id && d.product_id == selected.product_id
-                })
-                .map(|d| [d.vendor_id, d.product_id])
-                .collect(),
-            MouseBackendKind::Pulsar => self
-                .known_crazylight
-                .iter()
-                .filter(|d| {
-                    d.vendor_id == selected.vendor_id && d.product_id == selected.product_id
-                })
-                .map(|d| [d.vendor_id, d.product_id])
-                .collect(),
+        let devices = match selected.backend {
+            MouseBackendKind::Razer => &self.supported_razer,
+            MouseBackendKind::Pulsar => &self.known_crazylight,
+            MouseBackendKind::Logitech => &self.logitech_receivers,
         };
+        let mut matching: Vec<[u16; 2]> = devices
+            .iter()
+            .filter(|d| d.vendor_id == selected.vendor_id && d.product_id == selected.product_id)
+            .map(|d| [d.vendor_id, d.product_id])
+            .collect();
         if matching.is_empty() {
             return None;
         }

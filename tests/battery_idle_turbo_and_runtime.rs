@@ -423,6 +423,35 @@ fn idle_policy_pauses_verified_wireless_crazylight_skips_when_active_and_resumes
     }
 }
 
+#[test]
+fn logitech_mouse_is_left_alone_while_idle_but_checked_while_in_use() {
+    let mouse = classify_known_mouse(0x046D, 0xC54F, None).unwrap();
+    assert_eq!(mouse.backend, MouseBackendKind::Logitech);
+    let input = |last_input_ms, now_ms| IdleCheckInput {
+        mouse: Some(&mouse),
+        connection_token: Some("receiver:1"),
+        last_input_ms,
+        monitor_ready: true,
+        target_rate: 1000,
+        turbo_target: false,
+        enabled: true,
+        selection_key: "desktop",
+        now_ms,
+    };
+    let mut policy = MouseIdlePolicy::new(0);
+    let first = policy.decide(&input(0, 0));
+    policy.mark_verified(first.signature);
+
+    // G HUB can change the rate, so using the mouse does not skip the check.
+    let in_use = policy.decide(&input(1_000, 1_500));
+    assert!(!in_use.pause && !in_use.skip_verification);
+    policy.mark_verified(in_use.signature);
+
+    assert!(policy.decide(&input(1_000, 20_000)).pause);
+    let wake = policy.decide(&input(21_000, 21_000));
+    assert!(wake.resumed && !wake.pause && !wake.skip_verification);
+}
+
 // ============================================================================
 // turboAutomation.test.js (7 tests)
 // ============================================================================
@@ -977,6 +1006,7 @@ fn runtime_presentation_suppression_check_guard_retry_and_single_instance() {
             }))
         },
         |_, _, _| panic!("razer preferred"),
+        |_| panic!("razer preferred"),
         |_, _| {},
     )
     .unwrap();
