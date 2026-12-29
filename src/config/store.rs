@@ -5,6 +5,8 @@ use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
+use super::persistence::{read_with_backup, seed_backup, write_with_backup};
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("Failed to read persisted store at {path}: {source}")]
@@ -32,39 +34,58 @@ pub enum StoreError {
 pub struct PersistentStore {
     path: PathBuf,
     data: Map<String, Value>,
+    recovered_from_backup: bool,
 }
 
 impl PersistentStore {
-    /// Load `config.json`. If the file does not exist, initializes an empty object.
-    /// If the file exists but is unreadable or corrupt JSON, returns an error rather than
-    /// silently resetting persisted settings (matching `legacyStore.js` safety invariant).
+    /// Load a valid JSON object, using a validated backup if the primary is
+    /// missing or corrupt. Only a genuinely new store starts with empty data.
     pub fn load(path: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let path = path.into();
-        if !path.exists() {
-            return Ok(Self {
-                path,
-                data: Map::new(),
-            });
-        }
-        let raw = fs::read_to_string(&path).map_err(|source| StoreError::Read {
-            path: path.clone(),
-            source,
-        })?;
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Ok(Self {
-                path,
-                data: Map::new(),
-            });
-        }
-        let parsed: Value = serde_json::from_str(trimmed).map_err(|source| StoreError::Parse {
-            path: path.clone(),
+        let (data, recovered_from_backup) = read_with_backup(&path, Self::read_object)?;
+        Ok(Self {
+            path,
+            data: data.unwrap_or_default(),
+            recovered_from_backup,
+        })
+    }
+
+    fn read_object(path: &Path) -> Result<Option<Map<String, Value>>, StoreError> {
+        let raw = match fs::read(path) {
+            Ok(raw) => raw,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(StoreError::Read {
+                    path: path.to_path_buf(),
+                    source,
+                })
+            }
+        };
+        let parsed: Value = serde_json::from_slice(&raw).map_err(|source| StoreError::Parse {
+            path: path.to_path_buf(),
             source,
         })?;
         match parsed {
-            Value::Object(map) => Ok(Self { path, data: map }),
-            _ => Err(StoreError::InvalidRoot { path }),
+            Value::Object(map) => Ok(Some(map)),
+            _ => Err(StoreError::InvalidRoot {
+                path: path.to_path_buf(),
+            }),
         }
+    }
+
+    pub fn ensure_backup(&self) -> Result<(), StoreError> {
+        seed_backup(&self.path, Self::valid_object).map_err(|source| StoreError::Write {
+            path: self.path.clone(),
+            source,
+        })
+    }
+
+    fn valid_object(data: &[u8]) -> bool {
+        matches!(serde_json::from_slice::<Value>(data), Ok(Value::Object(_)))
+    }
+
+    pub fn recovered_from_backup(&self) -> bool {
+        self.recovered_from_backup
     }
 
     pub fn path(&self) -> &Path {
@@ -138,12 +159,6 @@ impl PersistentStore {
     }
 
     pub fn save(&self) -> Result<(), StoreError> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).map_err(|source| StoreError::Write {
-                path: self.path.clone(),
-                source,
-            })?;
-        }
         let mut json =
             serde_json::to_string_pretty(&Value::Object(self.data.clone())).map_err(|source| {
                 StoreError::Parse {
@@ -152,26 +167,11 @@ impl PersistentStore {
                 }
             })?;
         json.push('\n');
-        let tmp_path = self.path.with_extension("json.tmp");
-        fs::write(&tmp_path, json.as_bytes()).map_err(|source| StoreError::Write {
-            path: self.path.clone(),
-            source,
-        })?;
-        if let Err(err) = fs::rename(&tmp_path, &self.path) {
-            if self.path.exists() {
-                let _ = fs::remove_file(&self.path);
-                fs::rename(&tmp_path, &self.path).map_err(|source| StoreError::Write {
-                    path: self.path.clone(),
-                    source,
-                })?;
-            } else {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(StoreError::Write {
-                    path: self.path.clone(),
-                    source: err,
-                });
+        write_with_backup(&self.path, json.as_bytes(), Self::valid_object).map_err(|source| {
+            StoreError::Write {
+                path: self.path.clone(),
+                source,
             }
-        }
-        Ok(())
+        })
     }
 }
