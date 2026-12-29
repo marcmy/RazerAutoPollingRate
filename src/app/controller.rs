@@ -543,7 +543,7 @@ const SCAN_STOP_TIMEOUT: Duration = Duration::from_secs(6);
 struct BackendEngine {
     shared: Arc<SharedAppRuntime>,
     settings: AppSettings,
-    cached_config: Option<(Option<SystemTime>, u64, AppConfig)>,
+    cached_config: Option<(bool, Option<SystemTime>, u64, AppConfig)>,
     has_running_mode_rules: bool,
     session_locked: bool,
     display_off: bool,
@@ -684,13 +684,20 @@ impl BackendEngine {
     }
 
     fn load_config_cached(&mut self) -> AppConfig {
-        let meta_key = std::fs::metadata(&self.shared.paths.config_ini)
-            .ok()
-            .map(|m| (m.modified().ok(), m.len()));
-        if let (Some((mtime, len)), Some((cached_mtime, cached_len, cached_cfg))) =
-            (meta_key, self.cached_config.as_ref())
+        let path = &self.shared.paths.config_ini;
+        let meta_key = std::fs::metadata(path)
+            .map(|m| (false, m.modified().ok(), m.len()))
+            .or_else(|_| {
+                std::fs::metadata(crate::config::app_config::config_backup_path(path))
+                    .map(|m| (true, m.modified().ok(), m.len()))
+            })
+            .ok();
+        if let (
+            Some((backup, mtime, len)),
+            Some((cached_backup, cached_mtime, cached_len, cached_cfg)),
+        ) = (meta_key, self.cached_config.as_ref())
         {
-            if mtime == *cached_mtime && len == *cached_len {
+            if backup == *cached_backup && mtime == *cached_mtime && len == *cached_len {
                 return cached_cfg.clone();
             }
         }
@@ -698,8 +705,8 @@ impl BackendEngine {
         for w in &cfg.warnings {
             self.shared.error_logger.log(w, true);
         }
-        if let Some((mtime, len)) = meta_key {
-            self.cached_config = Some((mtime, len, cfg.clone()));
+        if let Some((backup, mtime, len)) = meta_key {
+            self.cached_config = Some((backup, mtime, len, cfg.clone()));
         } else {
             self.cached_config = None;
         }
@@ -3021,10 +3028,36 @@ pub fn run_native_app() -> i32 {
         }
     };
 
+    if store.recovered_from_backup() {
+        error_logger.log("Recovered persisted config.json from backup", false);
+    }
+    if let Err(err) = store.ensure_backup() {
+        error_logger.log(&format!("Unable to seed config.json backup: {err}"), true);
+    }
     if let Err(err) = ensure_config_file(&paths, &store, &mut |w| error_logger.log(w, true)) {
         error_logger.log(&format!("Failed to ensure config.ini: {err}"), true);
+        show_message_box(
+            "Razer Auto Polling Rate",
+            &format!("Unable to initialize polling settings:\n\n{err}"),
+            true,
+        );
+        return 1;
     }
-    let initial_cfg = read_app_config(&paths.config_ini);
+    let initial_cfg = match crate::config::app_config::try_read_app_config(&paths.config_ini) {
+        Ok(config) => config,
+        Err(err) => {
+            error_logger.log(&format!("Unable to read config.ini: {err}"), true);
+            show_message_box(
+                "Razer Auto Polling Rate",
+                &format!("Unable to read polling settings:\n\n{err}"),
+                true,
+            );
+            return 1;
+        }
+    };
+    if let Err(err) = crate::config::app_config::ensure_config_backup(&paths.config_ini) {
+        error_logger.log(&format!("Unable to seed config.ini backup: {err}"), true);
+    }
     for w in &initial_cfg.warnings {
         error_logger.log(w, true);
     }

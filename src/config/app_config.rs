@@ -1,8 +1,11 @@
 use std::collections::HashMap;
 use std::fs;
+use std::io;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+
+use super::persistence::{backup_path, read_with_backup, seed_backup, write_with_backup};
 
 use crate::config::game_metadata::{normalize_game_metadata, GameMetadataEntry};
 use crate::config::rates::parse_polling_rate;
@@ -342,15 +345,71 @@ pub fn serialize_app_config(
     out
 }
 
+pub fn ensure_config_backup(path: &Path) -> io::Result<()> {
+    seed_backup(path, valid_ini)
+}
+
+pub(crate) fn config_backup_path(path: &Path) -> std::path::PathBuf {
+    backup_path(path)
+}
+
 pub fn config_exists(path: &Path) -> bool {
-    path.is_file()
+    path.is_file() || config_backup_path(path).is_file()
+}
+
+/// Identify obvious corruption without requiring newer settings or rejecting
+/// partial, older/manual INI files with recognized sections.
+fn valid_ini(bytes: &[u8]) -> bool {
+    let Ok(content) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    if content.contains('\0') {
+        return false;
+    }
+    let sections = parse_ini(content);
+    ["settings", "game_folders", "game_metadata", "rules"]
+        .iter()
+        .any(|section| {
+            sections
+                .get(*section)
+                .is_some_and(|entries| !entries.is_empty())
+        })
+}
+
+fn read_valid_ini(path: &Path) -> io::Result<Option<AppConfig>> {
+    match fs::read(path) {
+        Ok(bytes) if valid_ini(&bytes) => {
+            let content = std::str::from_utf8(&bytes).expect("validated UTF-8");
+            Ok(Some(parse_app_config(content)))
+        }
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Invalid settings file at {}", path.display()),
+        )),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Startup must not silently substitute default polling rates for corrupt
+/// settings when neither the primary nor a backup can be read.
+pub fn try_read_app_config(path: &Path) -> io::Result<AppConfig> {
+    let (config, recovered) = read_with_backup(path, read_valid_ini)?;
+    let mut config = config.unwrap_or_default();
+    if recovered {
+        config.warnings.push(format!(
+            "Recovered settings from backup at {}",
+            backup_path(path).display()
+        ));
+    }
+    Ok(config)
 }
 
 pub fn read_app_config(path: &Path) -> AppConfig {
-    match fs::read_to_string(path) {
-        Ok(content) => parse_app_config(&content),
-        Err(_) => AppConfig::default(),
-    }
+    try_read_app_config(path).unwrap_or_else(|err| AppConfig {
+        warnings: vec![format!("Unable to read settings: {err}")],
+        ..AppConfig::default()
+    })
 }
 
 pub fn write_app_config(
@@ -359,22 +418,7 @@ pub fn write_app_config(
     entries: &[RuleEntry],
     game_folders: &[String],
     game_metadata: &[GameMetadataEntry],
-) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+) -> io::Result<()> {
     let serialized = serialize_app_config(settings, entries, game_folders, game_metadata);
-    let tmp_path = path.with_extension("ini.tmp");
-    fs::write(&tmp_path, serialized.as_bytes())?;
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        // On Windows, fs::rename replaces existing files on NTFS, but fallback cleanly if needed.
-        if path.exists() {
-            let _ = fs::remove_file(path);
-            fs::rename(&tmp_path, path)?;
-        } else {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-    }
-    Ok(())
+    write_with_backup(path, serialized.as_bytes(), valid_ini)
 }

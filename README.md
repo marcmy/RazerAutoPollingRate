@@ -88,6 +88,8 @@ The config file remains the backend storage, but normal use does not require ope
 
 Older `processlist.cfg` rules are migrated into `config.ini` the first time a new config is created.
 
+Settings writes flush a unique temporary file before atomically replacing the original. Successful saves keep a validated previous copy in `config.ini.bak` and `config.json.bak` (startup also seeds missing backups from valid existing files). If a primary is missing or obviously corrupt, the application will use a valid backup and log the recovery. If neither copy is readable, startup reports the error rather than silently resetting polling settings; keep the damaged files for manual recovery.
+
 Diagnostic logging is off by default. When enabled, the app uses running-process detection to start a dated per-program log only while one of your configured executables is running, even if foreground-window detection is the active switching mode. Logs are kept in:
 
 ```text
